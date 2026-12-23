@@ -416,6 +416,16 @@ struct drm_gem_object *vs_gem_prime_import_sg_table(struct drm_device *dev,
 	struct vs_gem_object *vs_obj;
 	size_t size = attach->dmabuf->size;
 
+	/*
+	 * The display controller scans out through the address of the first
+	 * entry only, so the buffer has to be contiguous for the display DMA
+	 * device (e.g. GPU buffers built from scattered pages are not).
+	 */
+	if (drm_prime_get_contiguous_size(sgt) < size) {
+		DRM_DEV_ERROR(dev->dev, "cannot import non-contiguous dma-buf of %zu bytes\n", size);
+		return ERR_PTR(-EINVAL);
+	}
+
 	size = PAGE_ALIGN(size);
 
 	vs_obj = vs_gem_alloc_object(dev, size);
