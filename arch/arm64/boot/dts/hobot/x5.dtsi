@@ -2196,7 +2196,7 @@
 		};
 
 		gc8000: gc8000@3c000000 {
-			compatible = "verisilicon,galcore";
+			compatible = "vivante,gc";
 			reg = <0x3c000000 0x10000>;
 			reg-names = "core_major";
 			interrupt-parent = <&gic>;
@@ -2204,6 +2204,7 @@
 				<GIC_SPI 34 IRQ_TYPE_LEVEL_HIGH>;
 			interrupt-names = "core_major";
 			clocks = <&hpsclks X5_GPU_PCLK>, <&hpsclks X5_GPU_GC8000L_ACLK>, <&hpsclks X5_GPU_GC8000L_CLK>;
+			clock-names = "reg", "bus", "core";
 			operating-points-v2 = <&gpu_opp_table>;
 			power-domains = <&power X5_GPU>;
 			#cooling-cells = <2>;
