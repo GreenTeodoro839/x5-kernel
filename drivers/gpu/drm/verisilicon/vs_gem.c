@@ -100,16 +100,68 @@ static void vs_gem_free_buf(struct vs_gem_object *vs_obj)
 	ion_free(priv->client, vs_obj->handle);
 }
 
+/*
+ * Build a private sg table describing the same memory as @src.
+ *
+ * The entries are rebuilt one by one instead of copied over, so that the
+ * chain/end markers of the new table stay intact and no DMA addresses are
+ * inherited from @src.
+ */
+static struct sg_table *vs_gem_dup_sg_table(struct sg_table *src)
+{
+	struct sg_table *sgt;
+	struct scatterlist *sg, *dst, *last = NULL;
+	unsigned int i;
+	int ret;
+
+	sgt = kmalloc(sizeof(*sgt), GFP_KERNEL);
+	if (!sgt)
+		return ERR_PTR(-ENOMEM);
+
+	ret = sg_alloc_table(sgt, src->orig_nents, GFP_KERNEL);
+	if (ret) {
+		kfree(sgt);
+		return ERR_PTR(ret);
+	}
+
+	dst = sgt->sgl;
+	for_each_sgtable_sg(src, sg, i) {
+		struct scatterlist *next = sg_next(dst);
+
+		sg_set_page(dst, sg_page(sg), sg->length, sg->offset);
+		last = dst;
+		dst  = next;
+	}
+	if (last)
+		sg_mark_end(last);
+
+	return sgt;
+}
+
 struct sg_table *vs_gem_prime_get_sg_table(struct drm_gem_object *obj)
 {
-	const struct vs_gem_object *vs_obj = to_vs_gem_object(obj);
+	struct vs_gem_object *vs_obj = to_vs_gem_object(obj);
+	struct sg_table *sgt;
 
 	if (!vs_obj->sgt) {
 		DRM_DEV_ERROR(obj->dev->dev, "failed to get sgtable.\n");
 		return ERR_PTR(-ENXIO);
 	}
 
-	return vs_obj->sgt;
+	/*
+	 * vs_obj->sgt is owned by the ION buffer and is freed by its heap.
+	 * The PRIME helpers expect a table for their own use here: the importer
+	 * maps it and drm_gem_unmap_dma_buf() releases it with sg_free_table()
+	 * and kfree(). Handing out the ION table this way left the heap with a
+	 * dangling pointer (double free on ion_free()) and vs_gem_free_buf()
+	 * with a NULL sgl, as soon as another device (e.g. a GPU) imported the
+	 * buffer.
+	 */
+	sgt = vs_gem_dup_sg_table(vs_obj->sgt);
+	if (IS_ERR(sgt))
+		DRM_DEV_ERROR(obj->dev->dev, "failed to get sgtable.\n");
+
+	return sgt;
 }
 
 static int vs_gem_mmap_obj(struct drm_gem_object *obj, struct vm_area_struct *vma)
