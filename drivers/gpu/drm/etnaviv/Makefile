@@ -13,6 +13,7 @@ etnaviv-y := \
 	etnaviv_iommu_v2.o \
 	etnaviv_iommu.o \
 	etnaviv_mmu.o \
+	etnaviv_flop_reset.o \
 	etnaviv_perfmon.o \
 	etnaviv_sched.o
 
