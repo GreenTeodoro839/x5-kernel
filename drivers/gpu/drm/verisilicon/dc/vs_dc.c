@@ -314,14 +314,34 @@ static int dc_get_all_devices(struct device *dev)
 			ret = -ENODEV;
 			goto err_clean;
 		}
+		ret = of_property_read_string_index(dev->of_node, "aux-names", i, &aux_name);
+		if (ret) {
+			put_device(&pdev->dev);
+			goto err_clean;
+		}
 		drvdata = platform_get_drvdata(pdev);
 		if (!drvdata) {
+			/*
+			 * The N2D engine is only used by gc_proc planes, which
+			 * are only compiled with CONFIG_VERISILICON_GC_PROC_SUPPORT.
+			 * Skip it when that support is disabled so the display
+			 * controller can bind without the out-of-tree vio_n2d driver.
+			 */
+			if (!IS_ENABLED(CONFIG_VERISILICON_GC_PROC_SUPPORT) &&
+			    of_device_is_compatible(pdev->dev.of_node,
+						    "verisilicon,gc820")) {
+				dev_info(dev, "skipping unbound N2D device %s\n",
+					 dev_name(&pdev->dev));
+				put_device(&pdev->dev);
+				continue;
+			}
+			put_device(&pdev->dev);
 			ret = -EPROBE_DEFER;
 			goto err_clean;
 		}
-		of_property_read_string_index(dev->of_node, "aux-names", i, &aux_name);
 		dc_dev = dc_add_device(&pdev->dev, aux_name);
 		if (IS_ERR(dc_dev)) {
+			put_device(&pdev->dev);
 			ret = PTR_ERR(dc_dev);
 			goto err_clean;
 		}
@@ -333,7 +353,7 @@ static int dc_get_all_devices(struct device *dev)
 err_clean:
 	list_for_each_entry_safe_reverse (dc_dev, tmp, &dc->aux_list, head) {
 		list_del(&dc_dev->head);
-		kfree(dc_dev);
+		devm_kfree(dc_dev->dev, dc_dev);
 	}
 	return ret;
 }

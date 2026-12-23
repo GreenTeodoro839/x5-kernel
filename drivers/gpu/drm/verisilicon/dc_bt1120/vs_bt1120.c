@@ -1084,7 +1084,7 @@ static int bt1120_get_all_devices(struct device *dev)
 err_clean:
 	list_for_each_entry_safe_reverse (bt1120_aux_device, tmp, &bt1120->aux_list, head) {
 		list_del(&bt1120_aux_device->head);
-		kfree(bt1120_aux_device);
+		devm_kfree(bt1120_aux_device->dev, bt1120_aux_device);
 	}
 	return ret;
 }
