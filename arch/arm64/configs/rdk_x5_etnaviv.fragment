@@ -21,6 +21,15 @@ CONFIG_DRM_ETNAVIV_THERMAL=y
 # and the GPU device tree node now only carries the etnaviv compatible.
 CONFIG_VS_GC8000L=n
 
+# Disable out-of-tree camsys/vpf glue in vs_drm and gc820 n2d (requires external
+# hobot-camera headers not present in standalone x5-kernel builds; unused by DRM/Wayland).
+CONFIG_VERISILICON_GC_PROC_SUPPORT=n
+CONFIG_HOBOT_VIO_N2D=n
+
 # Keep the release string at "6.1.83" so out-of-tree modules built for the
 # running board kernel keep a matching vermagic.
 CONFIG_LOCALVERSION=""
+
+# Allow building Linux 6.1.83 with newer host cross-compilers (e.g. GCC 14)
+# without failing on newly added warnings in untouched upstream/vendor files.
+CONFIG_WERROR=n
