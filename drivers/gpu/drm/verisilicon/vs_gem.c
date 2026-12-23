@@ -237,6 +237,7 @@ struct sg_table *vs_gem_prime_get_sg_table(struct drm_gem_object *obj)
 				    vs_obj->size, vs_obj->dma_attrs);
 	if (ret) {
 		DRM_DEV_ERROR(obj->dev->dev, "failed to get sgtable.\n");
+		kfree(sgt);
 		return ERR_PTR(ret);
 	}
 
