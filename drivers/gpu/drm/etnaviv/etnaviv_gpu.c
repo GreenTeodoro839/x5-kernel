@@ -13,6 +13,7 @@
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
+#include <linux/reset.h>
 #include <linux/thermal.h>
 
 #include "etnaviv_cmdbuf.h"
@@ -493,6 +494,29 @@ static void etnaviv_gpu_update_clock(struct etnaviv_gpu *gpu)
 		clock |= VIVS_HI_CLOCK_CONTROL_FSCALE_VAL(fscale);
 		etnaviv_gpu_load_clock(gpu, clock);
 	}
+}
+
+static int etnaviv_gpu_reset_deassert(struct etnaviv_gpu *gpu)
+{
+	int ret;
+
+	/*
+	 * 32 core clock cycles (slowest clock) required before deassertion
+	 * 1 microsecond might match all implementations without computation
+	 */
+	usleep_range(1, 2);
+
+	ret = reset_control_deassert(gpu->rst);
+	if (ret)
+		return ret;
+
+	/*
+	 * 128 core clock cycles (slowest clock) required before any activity on AHB
+	 * 1 microsecond might match all implementations without computation
+	 */
+	usleep_range(1, 2);
+
+	return 0;
 }
 
 static int etnaviv_hw_reset(struct etnaviv_gpu *gpu)
@@ -1546,8 +1570,14 @@ static int etnaviv_gpu_clk_enable(struct etnaviv_gpu *gpu)
 	if (ret)
 		goto disable_clk_core;
 
+	ret = etnaviv_gpu_reset_deassert(gpu);
+	if (ret)
+		goto disable_clk_shader;
+
 	return 0;
 
+disable_clk_shader:
+	clk_disable_unprepare(gpu->clk_shader);
 disable_clk_core:
 	clk_disable_unprepare(gpu->clk_core);
 disable_clk_bus:
@@ -1560,6 +1590,9 @@ disable_clk_reg:
 
 static int etnaviv_gpu_clk_disable(struct etnaviv_gpu *gpu)
 {
+	/* The core may lose power: keep it in reset until it is clocked again */
+	reset_control_assert(gpu->rst);
+
 	clk_disable_unprepare(gpu->clk_shader);
 	clk_disable_unprepare(gpu->clk_core);
 	clk_disable_unprepare(gpu->clk_bus);
@@ -1799,6 +1832,25 @@ static int etnaviv_gpu_platform_probe(struct platform_device *pdev)
 	gpu->mmio = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(gpu->mmio))
 		return PTR_ERR(gpu->mmio);
+
+	/*
+	 * Get the optional reset line. It is only ever toggled while the GPU is
+	 * powered and clocked: the first clock enable releases the reset and
+	 * every clock disable asserts it again, so the core is kept in reset
+	 * whenever its power domain may get powered down (see
+	 * etnaviv_gpu_clk_enable()/etnaviv_gpu_clk_disable()).
+	 *
+	 * Don't assert the reset here: at probe time the power domain may be
+	 * off and all clocks are disabled, which is not a valid state for a
+	 * reset handshake on every SoC (e.g. on the D-Robotics X5 the reset
+	 * controller runs a NOC idle handshake as part of the assert/deassert,
+	 * which needs a powered and clocked GPU interface and makes the assert
+	 * fail otherwise).
+	 */
+	gpu->rst = devm_reset_control_get_optional_exclusive(&pdev->dev, NULL);
+	if (IS_ERR(gpu->rst))
+		return dev_err_probe(dev, PTR_ERR(gpu->rst),
+				     "failed to get reset\n");
 
 	/* Get Interrupt: */
 	gpu->irq = platform_get_irq(pdev, 0);
