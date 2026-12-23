@@ -1,0 +1,26 @@
+# RDK X5 (D-Robotics X5 / Sunrise5): open-source Vivante GC8000L support.
+#
+# Merge on top of the board config:
+#   scripts/kconfig/merge_config.sh -m .config \
+#       arch/arm64/configs/rdk_x5_etnaviv.fragment
+#   make ARCH=arm64 olddefconfig
+#
+# etnaviv replaces the vendor galcore driver for the 3D GPU. It needs the
+# device tree GPU node to carry compatible = "vivante,gc" and the clock
+# names "reg", "bus", "core" (see gc8000@3c000000 in x5.dtsi).
+
+# Open-source Vivante GPU driver, as a module (etnaviv.ko). The etnaviv
+# Kconfig selects its dependencies (DRM_SCHED, SHMEM, SYNC_FILE, ...).
+CONFIG_DRM_ETNAVIV=m
+
+# Register the GPU as a thermal cooling device; the SoC thermal zone in
+# x5.dtsi already references &gc8000 in its cooling map.
+CONFIG_DRM_ETNAVIV_THERMAL=y
+
+# Do not build the vendor GC8000L driver (galcore.ko). etnaviv replaces it
+# and the GPU device tree node now only carries the etnaviv compatible.
+CONFIG_VS_GC8000L=n
+
+# Keep the release string at "6.1.83" so out-of-tree modules built for the
+# running board kernel keep a matching vermagic.
+CONFIG_LOCALVERSION=""
