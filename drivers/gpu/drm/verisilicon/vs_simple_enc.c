@@ -40,6 +40,11 @@
 #include "vs_crtc.h"
 #include "vs_simple_enc.h"
 
+static bool hdmi_bt1120;
+module_param(hdmi_bt1120, bool, 0444);
+MODULE_PARM_DESC(hdmi_bt1120,
+		 "Allow YUV-only crtc-bt1120 to drive HDMI-A-1 (default false)");
+
 static const struct simple_encoder_priv hdmi_priv = {.encoder_type = DRM_MODE_ENCODER_TMDS};
 
 static const struct simple_encoder_priv dsi_priv = {.encoder_type = DRM_MODE_ENCODER_DSI};
@@ -69,6 +74,13 @@ static int encoder_bind(struct device *dev, struct device *master, void *data)
 		return ret;
 
 	encoder->possible_crtcs = drm_of_find_possible_crtcs(drm_dev, dev->of_node);
+	if (simple->priv->encoder_type == DRM_MODE_ENCODER_TMDS && !hdmi_bt1120) {
+		static const char *const dc_crtcs[] = { "crtc-dc8000" };
+		u32 dc_mask = find_possible_crtcs_with_name(drm_dev, dc_crtcs,
+							    ARRAY_SIZE(dc_crtcs));
+		if (dc_mask & encoder->possible_crtcs)
+			encoder->possible_crtcs &= dc_mask;
+	}
 
 	/* output port is port1*/
 	bridge = devm_drm_of_get_bridge(dev, dev->of_node, 1, -1);

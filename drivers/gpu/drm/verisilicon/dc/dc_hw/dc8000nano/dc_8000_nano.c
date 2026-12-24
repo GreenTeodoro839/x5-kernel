@@ -474,7 +474,7 @@ static int disp_get_crc(struct dc_hw *hw, const struct dc_hw_proc_info *info, u3
 
 static int disp_get_underflow(struct dc_hw *hw, const struct dc_hw_proc_info *info, bool *value)
 {
-	*value = !!(dc_read(hw, GCREG_PANEL_STATE_Address));
+	*value = !!(dc_read(hw, GCREG_PANEL_STATE_Address) & 0x6);
 
 	return 0;
 }

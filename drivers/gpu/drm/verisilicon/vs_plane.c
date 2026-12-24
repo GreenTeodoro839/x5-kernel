@@ -33,6 +33,7 @@
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_framebuffer.h>
 #include <drm/drm_plane_helper.h>
+#include <drm/drm_gem_atomic_helper.h>
 #include <drm/drm_fb_dma_helper.h>
 #include <drm/drm_gem_dma_helper.h>
 
@@ -213,6 +214,7 @@ static void vs_plane_atomic_disable(struct drm_plane *plane, struct drm_atomic_s
 }
 
 static const struct drm_plane_helper_funcs vs_plane_helper_funcs = {
+	.prepare_fb	= drm_gem_plane_helper_prepare_fb,
 	.atomic_check	= vs_plane_atomic_check,
 	.atomic_update	= vs_plane_atomic_update,
 	.atomic_disable = vs_plane_atomic_disable,
