@@ -1267,6 +1267,16 @@ static int spinand_init(struct spinand_device *spinand)
 	if (ret)
 		goto err_cleanup_nanddev;
 
+	/*
+	 * Keep on-die ECC enabled at idle (matching power-on defaults) when the
+	 * on-die engine is selected. On SoCs like Horizon X5 whose BootROM BL1
+	 * assumes POR ECC_EN=1 after a warm reset (and SPI-NAND 0xFF software
+	 * reset does not restore REG_CFG), leaving ECC_EN=0 until the first
+	 * non-raw MTD read causes BL2 checksum failure on reboot.
+	 */
+	if (nand->ecc.engine && nand->ecc.engine == nand->ecc.ondie_engine)
+		spinand_ecc_enable(spinand, true);
+
 	mtd->_read_oob = spinand_mtd_read;
 	mtd->_write_oob = spinand_mtd_write;
 	mtd->_block_isbad = spinand_mtd_block_isbad;
@@ -1375,6 +1385,19 @@ static int spinand_remove(struct spi_mem *mem)
 	return 0;
 }
 
+static void spinand_shutdown(struct spi_mem *mem)
+{
+	struct spinand_device *spinand = spi_mem_get_drvdata(mem);
+	struct nand_device *nand = spinand_to_nand(spinand);
+
+	mutex_lock(&spinand->lock);
+	if (nand->ecc.engine && nand->ecc.engine == nand->ecc.ondie_engine)
+		spinand_ecc_enable(spinand, true);
+	if (spinand->flags & SPINAND_HAS_QE_BIT)
+		spinand_upd_cfg(spinand, CFG_QUAD_ENABLE, 0);
+	mutex_unlock(&spinand->lock);
+}
+
 static const struct spi_device_id spinand_ids[] = {
 	{ .name = "spi-nand" },
 	{ /* sentinel */ },
@@ -1399,6 +1422,7 @@ static struct spi_mem_driver spinand_drv = {
 	},
 	.probe = spinand_probe,
 	.remove = spinand_remove,
+	.shutdown = spinand_shutdown,
 };
 module_spi_mem_driver(spinand_drv);
 
