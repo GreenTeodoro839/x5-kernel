@@ -1956,6 +1956,62 @@ static int etnaviv_gpu_platform_remove(struct platform_device *pdev)
 	return 0;
 }
 
+static void etnaviv_gpu_platform_shutdown(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	struct etnaviv_gpu *gpu = platform_get_drvdata(pdev);
+
+	if (!gpu)
+		return;
+
+	/*
+	 * Reboot-time hygiene for SoCs like the Horizon X5, where nothing
+	 * between this kernel and the mask ROM re-initialises the GPU: park
+	 * the core before the SoC reset instead of handing the warm reboot
+	 * a GPU that is mid-transaction or stuck in a hang-recovery storm.
+	 * The vendor galcore driver does the same through its .shutdown.
+	 *
+	 * Drain any in-flight runtime-PM callback and disable runtime PM
+	 * first: etnaviv_gpu_recover_hang() gates its MMIO work on
+	 * pm_runtime_get_sync(), which fails once PM is disabled, so the
+	 * hang-recovery worker turns into a no-op instead of racing the
+	 * park below.
+	 */
+	pm_runtime_barrier(dev);
+	pm_runtime_disable(dev);
+
+	/* Already parked by runtime PM: nothing left to do. */
+	if (IS_ENABLED(CONFIG_PM) && pm_runtime_status_suspended(dev))
+		return;
+
+	/*
+	 * The GPU is still active.  Serialize against a recovery worker
+	 * that may be mid-flight (it holds gpu->lock around the reset and
+	 * MMU re-init).  etnaviv_gpu_hw_suspend() takes gpu->lock itself,
+	 * so inline its body here with the lock held by the caller instead.
+	 */
+	mutex_lock(&gpu->lock);
+
+	if (gpu->initialized && gpu->fe_running) {
+		/* Replace the last WAIT with END */
+		etnaviv_buffer_end(gpu);
+
+		/*
+		 * We know that only the FE is busy here, this should
+		 * happen quickly.  If we fail, just warn and continue.
+		 */
+		etnaviv_gpu_wait_idle(gpu, 100);
+
+		gpu->fe_running = false;
+	}
+	gpu->exec_state = -1;
+
+	/* Hard park: hold the core in reset and gate all its clocks. */
+	etnaviv_gpu_clk_disable(gpu);
+
+	mutex_unlock(&gpu->lock);
+}
+
 #ifdef CONFIG_PM
 static int etnaviv_gpu_rpm_suspend(struct device *dev)
 {
@@ -2015,5 +2071,6 @@ struct platform_driver etnaviv_gpu_driver = {
 	},
 	.probe = etnaviv_gpu_platform_probe,
 	.remove = etnaviv_gpu_platform_remove,
+	.shutdown = etnaviv_gpu_platform_shutdown,
 	.id_table = gpu_ids,
 };
