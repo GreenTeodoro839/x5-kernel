@@ -5,6 +5,8 @@
  * Copyright (C) 2021-2023 CHIPS&MEDIA INC
  */
 
+#include <linux/pm_runtime.h>
+
 #include "wave5-helper.h"
 
 #define DEFAULT_BS_SIZE(width, height) ((width) * (height) / 8 * 3)
@@ -36,7 +38,7 @@ void wave5_cleanup_instance(struct vpu_instance *inst)
 	 * wave5_vpu_dec_register_device() and freed at
 	 * wave5_vpu_dec_unregister_device().
 	 */
-	if (list_is_singular(&inst->list) &&
+	if (list_empty(&inst->dev->instances) &&
 	    inst->dev->product_code != WAVE515_CODE)
 		wave5_vdi_free_sram(inst->dev);
 
@@ -49,7 +51,6 @@ void wave5_cleanup_instance(struct vpu_instance *inst)
 		v4l2_fh_del(&inst->v4l2_fh);
 		v4l2_fh_exit(&inst->v4l2_fh);
 	}
-	list_del_init(&inst->list);
 	ida_free(&inst->dev->inst_ida, inst->id);
 	kfree(inst->codec_info);
 	kfree(inst);
@@ -60,25 +61,39 @@ int wave5_vpu_release_device(struct file *filp,
 			     char *name)
 {
 	struct vpu_instance *inst = wave5_to_vpu_inst(filp->private_data);
+	struct vpu_device *dev = inst->dev;
 	int ret = 0;
 
+	/*
+	 * Each open instance holds a pm_runtime reference acquired in
+	 * wave5_vpu_open_{dec,enc}() so X5_VIDEO and vpu_iommu stay powered
+	 * throughout active jobs, SIGKILL teardown, and DMA cleanup.
+	 */
+	mutex_lock(&dev->irq_lock);
+	inst->closing = true;
+	mutex_unlock(&dev->irq_lock);
+
 	v4l2_m2m_ctx_release(inst->v4l2_fh.m2m_ctx);
+
 	if (inst->state != VPU_INST_STATE_NONE) {
 		u32 fail_res;
 
 		ret = close_func(inst, &fail_res);
-		if (fail_res == WAVE5_SYSERR_VPU_STILL_RUNNING) {
-			dev_err(inst->dev->dev, "%s close failed, device is still running\n",
-				name);
-			return -EBUSY;
-		}
-		if (ret && ret != -EIO) {
-			dev_err(inst->dev->dev, "%s close, fail: %d\n", name, ret);
-			return ret;
-		}
+		if (ret && fail_res == WAVE5_SYSERR_VPU_STILL_RUNNING)
+			dev_err(dev->dev, "%s close failed, device is still running\n", name);
+		else if (ret && ret != -EIO)
+			dev_err(dev->dev, "%s close, fail: %d\n", name, ret);
 	}
 
+	mutex_lock(&dev->irq_lock);
+	list_del_init(&inst->list);
+	if (list_empty(&dev->instances))
+		pm_runtime_dont_use_autosuspend(dev->dev);
+	mutex_unlock(&dev->irq_lock);
+
 	wave5_cleanup_instance(inst);
+	pm_runtime_mark_last_busy(dev->dev);
+	pm_runtime_put_autosuspend(dev->dev);
 
 	return ret;
 }

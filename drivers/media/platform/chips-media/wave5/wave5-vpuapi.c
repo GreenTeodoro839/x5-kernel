@@ -54,9 +54,7 @@ int wave5_vpu_flush_instance(struct vpu_instance *inst)
 	int ret = 0;
 	int retry = 0;
 
-	ret = mutex_lock_interruptible(&inst->dev->hw_lock);
-	if (ret)
-		return ret;
+	mutex_lock(&inst->dev->hw_lock);
 	do {
 		/*
 		 * Repeat the FLUSH command until the firmware reports that the
@@ -70,11 +68,14 @@ int wave5_vpu_flush_instance(struct vpu_instance *inst)
 			mutex_unlock(&inst->dev->hw_lock);
 			return ret;
 		}
-		if (ret == -EBUSY && retry++ >= MAX_FIRMWARE_CALL_RETRY) {
-			dev_warn(inst->dev->dev, "Flush of %s instance with id: %d timed out!\n",
-				 inst->type == VPU_INST_TYPE_DEC ? "DECODER" : "ENCODER", inst->id);
-			mutex_unlock(&inst->dev->hw_lock);
-			return -ETIMEDOUT;
+		if (ret == -EBUSY) {
+			if (retry++ >= MAX_FIRMWARE_CALL_RETRY * 5) {
+				dev_warn(inst->dev->dev, "Flush of %s instance with id: %d timed out!\n",
+					 inst->type == VPU_INST_TYPE_DEC ? "DECODER" : "ENCODER", inst->id);
+				mutex_unlock(&inst->dev->hw_lock);
+				return -ETIMEDOUT;
+			}
+			usleep_range(5000, 10000);
 		}
 	} while (ret != 0);
 	mutex_unlock(&inst->dev->hw_lock);
@@ -197,32 +198,49 @@ int wave5_vpu_dec_close(struct vpu_instance *inst, u32 *fail_res)
 	int retry = 0;
 	struct vpu_device *vpu_dev = inst->dev;
 	int i;
-	int inst_count = 0;
-	struct vpu_instance *inst_elm;
 
 	*fail_res = 0;
 	if (!inst->codec_info)
 		return -EINVAL;
 
-	pm_runtime_resume_and_get(inst->dev->dev);
-
-	ret = mutex_lock_interruptible(&vpu_dev->hw_lock);
-	if (ret) {
-		pm_runtime_put_sync(inst->dev->dev);
+	ret = pm_runtime_resume_and_get(inst->dev->dev);
+	if (ret)
 		return ret;
-	}
+
+	mutex_lock(&vpu_dev->hw_lock);
 
 	do {
+		*fail_res = 0;
 		ret = wave5_vpu_dec_finish_seq(inst, fail_res);
-		if (ret < 0 && *fail_res != WAVE5_SYSERR_VPU_STILL_RUNNING) {
+		if (ret == 0)
+			break;
+
+		if (*fail_res != WAVE5_SYSERR_VPU_STILL_RUNNING) {
 			dev_warn(inst->dev->dev, "dec_finish_seq timed out\n");
 			goto unlock_and_return;
 		}
 
-		if (*fail_res == WAVE5_SYSERR_VPU_STILL_RUNNING &&
-		    retry++ >= MAX_FIRMWARE_CALL_RETRY) {
-			ret = -ETIMEDOUT;
-			goto unlock_and_return;
+		{
+			struct dec_output_info dec_info;
+
+			if (retry++ >= MAX_FIRMWARE_CALL_RETRY * 5) {
+				ret = -ETIMEDOUT;
+				goto unlock_and_return;
+			}
+			if (wave5_vpu_dec_set_bitstream_flag(inst, true) == -ETIMEDOUT) {
+				ret = -ETIMEDOUT;
+				goto unlock_and_return;
+			}
+			memset(&dec_info, 0, sizeof(dec_info));
+			if (wave5_vpu_dec_get_result(inst, &dec_info) == -ETIMEDOUT) {
+				ret = -ETIMEDOUT;
+				goto unlock_and_return;
+			}
+			if (wave5_vpu_hw_flush_instance(inst) == -ETIMEDOUT) {
+				ret = -ETIMEDOUT;
+				goto unlock_and_return;
+			}
+			usleep_range(5000, 10000);
 		}
 	} while (ret != 0);
 
@@ -239,11 +257,6 @@ int wave5_vpu_dec_close(struct vpu_instance *inst, u32 *fail_res)
 	}
 
 	wave5_vdi_free_dma_memory(vpu_dev, &p_dec_info->vb_task);
-
-	list_for_each_entry(inst_elm, &vpu_dev->instances, list)
-		inst_count++;
-	if (inst_count == 1)
-		pm_runtime_dont_use_autosuspend(vpu_dev->dev);
 
 unlock_and_return:
 	mutex_unlock(&vpu_dev->hw_lock);
@@ -456,12 +469,9 @@ int wave5_vpu_dec_set_rd_ptr(struct vpu_instance *inst, dma_addr_t addr, int upd
 
 dma_addr_t wave5_vpu_dec_get_rd_ptr(struct vpu_instance *inst)
 {
-	int ret;
 	dma_addr_t rd_ptr;
 
-	ret = mutex_lock_interruptible(&inst->dev->hw_lock);
-	if (ret)
-		return ret;
+	mutex_lock(&inst->dev->hw_lock);
 
 	rd_ptr = wave5_dec_get_rd_ptr(inst);
 
@@ -487,9 +497,7 @@ int wave5_vpu_dec_get_output_info(struct vpu_instance *inst, struct dec_output_i
 
 	p_dec_info = &inst->codec_info->dec_info;
 
-	ret = mutex_lock_interruptible(&vpu_dev->hw_lock);
-	if (ret)
-		return ret;
+	mutex_lock(&vpu_dev->hw_lock);
 
 	memset(info, 0, sizeof(*info));
 
@@ -609,9 +617,7 @@ int wave5_vpu_dec_set_disp_flag(struct vpu_instance *inst, int index)
 	if (index >= p_dec_info->num_of_display_fbs)
 		return -EINVAL;
 
-	ret = mutex_lock_interruptible(&vpu_dev->hw_lock);
-	if (ret)
-		return ret;
+	mutex_lock(&vpu_dev->hw_lock);
 	ret = wave5_dec_set_disp_flag(inst, index);
 	mutex_unlock(&vpu_dev->hw_lock);
 
@@ -710,35 +716,45 @@ int wave5_vpu_enc_close(struct vpu_instance *inst, u32 *fail_res)
 	int ret;
 	int retry = 0;
 	struct vpu_device *vpu_dev = inst->dev;
-	int inst_count = 0;
-	struct vpu_instance *inst_elm;
 
 	*fail_res = 0;
 	if (!inst->codec_info)
 		return -EINVAL;
 
-	pm_runtime_resume_and_get(inst->dev->dev);
-
-	ret = mutex_lock_interruptible(&vpu_dev->hw_lock);
-	if (ret) {
-		pm_runtime_resume_and_get(inst->dev->dev);
+	ret = pm_runtime_resume_and_get(inst->dev->dev);
+	if (ret)
 		return ret;
-	}
+
+	mutex_lock(&vpu_dev->hw_lock);
 
 	do {
+		*fail_res = 0;
 		ret = wave5_vpu_enc_finish_seq(inst, fail_res);
-		if (ret < 0 && *fail_res != WAVE5_SYSERR_VPU_STILL_RUNNING) {
+		if (ret == 0)
+			break;
+
+		if (*fail_res != WAVE5_SYSERR_VPU_STILL_RUNNING) {
 			dev_warn(inst->dev->dev, "enc_finish_seq timed out\n");
-			pm_runtime_resume_and_get(inst->dev->dev);
-			mutex_unlock(&vpu_dev->hw_lock);
-			return ret;
+			goto unlock_and_return;
 		}
 
-		if (*fail_res == WAVE5_SYSERR_VPU_STILL_RUNNING &&
-		    retry++ >= MAX_FIRMWARE_CALL_RETRY) {
-			pm_runtime_resume_and_get(inst->dev->dev);
-			mutex_unlock(&vpu_dev->hw_lock);
-			return -ETIMEDOUT;
+		{
+			struct enc_output_info enc_info;
+
+			if (retry++ >= MAX_FIRMWARE_CALL_RETRY * 5) {
+				ret = -ETIMEDOUT;
+				goto unlock_and_return;
+			}
+			memset(&enc_info, 0, sizeof(enc_info));
+			if (wave5_vpu_enc_get_result(inst, &enc_info) == -ETIMEDOUT) {
+				ret = -ETIMEDOUT;
+				goto unlock_and_return;
+			}
+			if (wave5_vpu_hw_flush_instance(inst) == -ETIMEDOUT) {
+				ret = -ETIMEDOUT;
+				goto unlock_and_return;
+			}
+			usleep_range(5000, 10000);
 		}
 	} while (ret != 0);
 
@@ -755,15 +771,10 @@ int wave5_vpu_enc_close(struct vpu_instance *inst, u32 *fail_res)
 
 	wave5_vdi_free_dma_memory(vpu_dev, &p_enc_info->vb_task);
 
-	list_for_each_entry(inst_elm, &vpu_dev->instances, list)
-		inst_count++;
-	if (inst_count == 1)
-		pm_runtime_dont_use_autosuspend(vpu_dev->dev);
-
+unlock_and_return:
 	mutex_unlock(&vpu_dev->hw_lock);
 	pm_runtime_put_sync(inst->dev->dev);
-
-	return 0;
+	return ret;
 }
 
 int wave5_vpu_enc_register_frame_buffer(struct vpu_instance *inst, unsigned int num,
@@ -878,9 +889,7 @@ int wave5_vpu_enc_get_output_info(struct vpu_instance *inst, struct enc_output_i
 	int ret;
 	struct vpu_device *vpu_dev = inst->dev;
 
-	ret = mutex_lock_interruptible(&vpu_dev->hw_lock);
-	if (ret)
-		return ret;
+	mutex_lock(&vpu_dev->hw_lock);
 
 	ret = wave5_vpu_enc_get_result(inst, info);
 	if (ret) {

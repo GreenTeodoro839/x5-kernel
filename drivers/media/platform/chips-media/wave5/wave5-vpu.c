@@ -58,6 +58,7 @@ static void wave5_vpu_handle_irq(void *dev_id)
 	wave5_vdi_write_register(dev, W5_VPU_VINT_REASON_CLR, irq_reason);
 	wave5_vdi_write_register(dev, W5_VPU_VINT_CLEAR, 0x1);
 
+	mutex_lock(&dev->irq_lock);
 	list_for_each_entry(inst, &dev->instances, list) {
 		seq_done = wave5_vdi_read_register(dev, W5_RET_SEQ_DONE_INSTANCE_INFO);
 		cmd_done = wave5_vdi_read_register(dev, W5_RET_QUEUE_CMD_DONE_INST);
@@ -84,12 +85,16 @@ static void wave5_vpu_handle_irq(void *dev_id)
 				cmd_done &= ~BIT(inst->id);
 				wave5_vdi_write_register(dev, W5_RET_QUEUE_CMD_DONE_INST,
 							 cmd_done);
-				inst->ops->finish_process(inst);
+				if (inst->closing)
+					complete(&inst->irq_done);
+				else
+					inst->ops->finish_process(inst);
 			}
 		}
 
 		wave5_vpu_clear_interrupt(inst, irq_reason);
 	}
+	mutex_unlock(&dev->irq_lock);
 }
 
 static irqreturn_t wave5_vpu_irq_thread(int irq, void *dev_id)
@@ -157,6 +162,7 @@ static int wave5_vpu_load_firmware(struct device *dev, const char *fw_name,
 static __maybe_unused int wave5_pm_suspend(struct device *dev)
 {
 	struct vpu_device *vpu = dev_get_drvdata(dev);
+	int ret;
 
 	if (pm_runtime_suspended(dev))
 		return 0;
@@ -164,7 +170,15 @@ static __maybe_unused int wave5_pm_suspend(struct device *dev)
 	if (vpu->irq < 0)
 		hrtimer_cancel(&vpu->hrtimer);
 
-	wave5_vpu_sleep_wake(dev, true, NULL, 0);
+	ret = wave5_vpu_sleep_wake(dev, true, NULL, 0);
+	if (ret) {
+		if (vpu->irq < 0 && !hrtimer_active(&vpu->hrtimer))
+			hrtimer_start(&vpu->hrtimer,
+				      ns_to_ktime(vpu->vpu_poll_interval * NSEC_PER_MSEC),
+				      HRTIMER_MODE_REL_PINNED);
+		return ret;
+	}
+
 	clk_bulk_disable_unprepare(vpu->num_clks, vpu->clks);
 
 	return 0;
@@ -173,12 +187,17 @@ static __maybe_unused int wave5_pm_suspend(struct device *dev)
 static __maybe_unused int wave5_pm_resume(struct device *dev)
 {
 	struct vpu_device *vpu = dev_get_drvdata(dev);
-	int ret = 0;
+	int ret;
 
-	wave5_vpu_sleep_wake(dev, false, NULL, 0);
 	ret = clk_bulk_prepare_enable(vpu->num_clks, vpu->clks);
 	if (ret) {
 		dev_err(dev, "Enabling clocks, fail: %d\n", ret);
+		return ret;
+	}
+
+	ret = wave5_vpu_sleep_wake(dev, false, NULL, 0);
+	if (ret) {
+		clk_bulk_disable_unprepare(vpu->num_clks, vpu->clks);
 		return ret;
 	}
 
@@ -186,7 +205,7 @@ static __maybe_unused int wave5_pm_resume(struct device *dev)
 		hrtimer_start(&vpu->hrtimer, ns_to_ktime(vpu->vpu_poll_interval * NSEC_PER_MSEC),
 			      HRTIMER_MODE_REL_PINNED);
 
-	return ret;
+	return 0;
 }
 
 static const struct dev_pm_ops wave5_pm_ops = {
@@ -224,6 +243,7 @@ static int wave5_vpu_probe(struct platform_device *pdev)
 
 	mutex_init(&dev->dev_lock);
 	mutex_init(&dev->hw_lock);
+	mutex_init(&dev->irq_lock);
 	dev_set_drvdata(&pdev->dev, dev);
 	dev->dev = &pdev->dev;
 
@@ -324,8 +344,15 @@ static int wave5_vpu_probe(struct platform_device *pdev)
 
 	pm_runtime_set_autosuspend_delay(&pdev->dev, 100);
 	pm_runtime_use_autosuspend(&pdev->dev);
+	pm_runtime_get_noresume(&pdev->dev);
+	ret = pm_runtime_set_active(&pdev->dev);
+	if (ret) {
+		pm_runtime_put_noidle(&pdev->dev);
+		goto err_enc_unreg;
+	}
 	pm_runtime_enable(&pdev->dev);
-	wave5_vpu_sleep_wake(&pdev->dev, true, NULL, 0);
+	pm_runtime_mark_last_busy(&pdev->dev);
+	pm_runtime_put_autosuspend(&pdev->dev);
 
 	return 0;
 
@@ -350,23 +377,46 @@ err_reset_assert:
 static int wave5_vpu_remove(struct platform_device *pdev)
 {
 	struct vpu_device *dev = dev_get_drvdata(&pdev->dev);
+	int ret;
 
 	if (dev->irq < 0) {
-		kthread_destroy_worker(dev->worker);
 		hrtimer_cancel(&dev->hrtimer);
+		kthread_cancel_work_sync(&dev->work);
+		kthread_destroy_worker(dev->worker);
 	}
 
-	pm_runtime_put_sync(&pdev->dev);
-	pm_runtime_disable(&pdev->dev);
+	ret = pm_runtime_resume_and_get(&pdev->dev);
+	if (ret)
+		return ret;
 
-	mutex_destroy(&dev->dev_lock);
-	mutex_destroy(&dev->hw_lock);
-	reset_control_assert(dev->resets);
-	clk_bulk_disable_unprepare(dev->num_clks, dev->clks);
 	wave5_vpu_enc_unregister_device(dev);
 	wave5_vpu_dec_unregister_device(dev);
 	v4l2_device_unregister(&dev->v4l2_dev);
+	if (dev->irq >= 0)
+		devm_free_irq(&pdev->dev, dev->irq, dev);
+
+	/*
+	 * Put VPU firmware to sleep while vdb_register and common_mem are still
+	 * mapped, then release DMA memory while X5_VIDEO power-domain is still
+	 * active (vpu_iommu requires X5_VIDEO power for TLB unmap), and finally
+	 * tear down runtime PM without re-entering wave5_pm_suspend().
+	 */
+	wave5_vpu_sleep_wake(&pdev->dev, true, NULL, 0);
 	wave5_vdi_release(&pdev->dev);
+
+	pm_runtime_disable(&pdev->dev);
+	pm_runtime_set_suspended(&pdev->dev);
+	pm_runtime_put_noidle(&pdev->dev);
+	clk_bulk_disable_unprepare(dev->num_clks, dev->clks);
+
+	mutex_destroy(&dev->dev_lock);
+	mutex_destroy(&dev->hw_lock);
+	mutex_destroy(&dev->irq_lock);
+	/*
+	 * Do not assert dev->resets after suspending clocks/power-domain:
+	 * on Horizon X5 asserting VIDEO_CODEC_RESET while X5_VIDEO is off
+	 * can hang the NOC idle handshake and trigger a watchdog reset.
+	 */
 	ida_destroy(&dev->inst_ida);
 
 	return 0;
