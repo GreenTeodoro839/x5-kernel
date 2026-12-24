@@ -88,7 +88,7 @@ static const struct file_operations fops = {
 };
 
 static struct drm_driver vs_drm_driver = {
-	.driver_features	   = DRIVER_MODESET | DRIVER_ATOMIC | DRIVER_GEM | DRIVER_RENDER,
+	.driver_features	   = DRIVER_MODESET | DRIVER_ATOMIC | DRIVER_GEM,
 	.lastclose		   = drm_fb_helper_lastclose,
 	.prime_handle_to_fd	   = drm_gem_prime_handle_to_fd,
 	.prime_fd_to_handle	   = drm_gem_prime_fd_to_handle,

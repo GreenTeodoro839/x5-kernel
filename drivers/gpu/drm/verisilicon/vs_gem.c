@@ -422,7 +422,7 @@ struct drm_gem_object *vs_gem_prime_import_sg_table(struct drm_device *dev,
 	 * device (e.g. GPU buffers built from scattered pages are not).
 	 */
 	if (drm_prime_get_contiguous_size(sgt) < size) {
-		DRM_DEV_ERROR(dev->dev, "cannot import non-contiguous dma-buf of %zu bytes\n", size);
+		DRM_DEV_DEBUG_KMS(dev->dev, "cannot import non-contiguous dma-buf of %zu bytes\n", size);
 		return ERR_PTR(-EINVAL);
 	}
 
