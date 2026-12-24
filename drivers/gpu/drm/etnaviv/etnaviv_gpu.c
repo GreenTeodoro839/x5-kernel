@@ -1631,9 +1631,12 @@ disable_clk_reg:
 
 static int etnaviv_gpu_clk_disable(struct etnaviv_gpu *gpu)
 {
-	/* The core may lose power: keep it in reset until it is clocked again */
-	reset_control_assert(gpu->rst);
-
+	/*
+	 * Do not assert gpu->rst on every runtime clock-off: on Horizon X5 the
+	 * reset controller executes a NOC idle handshake (ISO_CG_GPU3D) that
+	 * can desync with runtime PM / module reload if asserted on suspend.
+	 * Vendor galcore only deasserts the GPU reset on clock enable.
+	 */
 	clk_disable_unprepare(gpu->clk_shader);
 	clk_disable_unprepare(gpu->clk_core);
 	clk_disable_unprepare(gpu->clk_bus);
