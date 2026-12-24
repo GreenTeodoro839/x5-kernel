@@ -90,11 +90,30 @@ static inline void CMD_STALL(struct etnaviv_cmdbuf *buffer, u32 from, u32 to)
 	OUT(buffer, VIV_FE_STALL_TOKEN_FROM(from) | VIV_FE_STALL_TOKEN_TO(to));
 }
 
+static inline void CMD_STALL_PREFETCH(struct etnaviv_cmdbuf *buffer, u32 from,
+				      u32 to)
+{
+	buffer->user_size = ALIGN(buffer->user_size, 8);
+
+	OUT(buffer, VIV_FE_STALL_HEADER_OP_STALL);
+	OUT(buffer, VIV_FE_STALL_TOKEN_FROM(from) | VIV_FE_STALL_TOKEN_TO(to) |
+		    VIV_FE_STALL_TOKEN_UNK28(0x3));
+}
+
 static inline void CMD_SEM(struct etnaviv_cmdbuf *buffer, u32 from, u32 to)
 {
 	CMD_LOAD_STATE(buffer, VIVS_GL_SEMAPHORE_TOKEN,
 		       VIVS_GL_SEMAPHORE_TOKEN_FROM(from) |
 		       VIVS_GL_SEMAPHORE_TOKEN_TO(to));
+}
+
+static inline void CMD_SEM_PREFETCH(struct etnaviv_cmdbuf *buffer, u32 from,
+				    u32 to)
+{
+	CMD_LOAD_STATE(buffer, VIVS_GL_SEMAPHORE_TOKEN,
+		       VIVS_GL_SEMAPHORE_TOKEN_FROM(from) |
+		       VIVS_GL_SEMAPHORE_TOKEN_TO(to) |
+		       VIVS_GL_SEMAPHORE_TOKEN_UNK28(0x3));
 }
 
 #endif /* __ETNAVIV_BUFFER_H__ */
