@@ -6,6 +6,7 @@
  */
 
 #include <linux/clk.h>
+#include <linux/delay.h>
 #include <linux/err.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
@@ -25,12 +26,15 @@
 
 #define DRIVER_NAME "dw_spi_mmio"
 
+struct dw_spi_vs;
+
 struct dw_spi_mmio {
 	struct dw_spi  dws;
 	struct clk     *clk;
 	struct clk     *pclk;
 	void           *priv;
 	struct reset_control *rstc;
+	struct dw_spi_vs *vs_priv;	/* set by dw_spi_horizon_init() */
 };
 
 #define MSCC_CPU_SYSTEM_CTRL_GENERAL_CTRL	0x24
@@ -335,6 +339,7 @@ static int dw_spi_horizon_init(struct platform_device *pdev,
 
 	dwsmmio->dws.set_cs = dws_vs->dsp_cs ? dw_dsp_spi_vs_set_cs : dw_spi_vs_set_cs;
 	dwsmmio->priv = dws_vs;
+	dwsmmio->vs_priv = dws_vs;
 
 	dwsmmio->dws.ip = DW_HSSI_ID;
 
@@ -471,6 +476,44 @@ static int dw_spi_mmio_remove(struct platform_device *pdev)
 	return 0;
 }
 
+static void dw_spi_mmio_shutdown(struct platform_device *pdev)
+{
+	struct dw_spi_mmio *dwsmmio = platform_get_drvdata(pdev);
+	struct dw_spi_vs *dws_vs = dwsmmio->vs_priv;
+
+	/*
+	 * Warm-reboot hygiene for the Horizon X5: right after a warm reset
+	 * the boot ROM and BL1 re-program this DW SSI controller to read
+	 * the boot firmware from SPI NAND, but they rely on power-on
+	 * defaults for the state this driver owns:
+	 *
+	 *  1. the syscon-routed chip-select bits, which dw_spi_vs_set_cs()
+	 *     and dw_dsp_spi_vs_set_cs() leave at "driven from the syscon"
+	 *     instead of the power-on default 0, where the SSI controller
+	 *     owns the chip select;
+	 *
+	 *  2. the controller registers, which otherwise keep whatever
+	 *     CTRLR0 / baud rate the last Linux transfer programmed, as
+	 *     the reset registers live in the always-on CRM domain and
+	 *     their state survives the warm reset.
+	 *
+	 * Return both to their power-on state: clear the chip-select bits
+	 * of the first CS (the one the boot chain uses) and pulse the
+	 * peripheral reset line.  The clocks are deliberately left
+	 * enabled, which is their power-on state, so the boot ROM can
+	 * talk to the flash right away.
+	 */
+	if (dws_vs)
+		regmap_update_bits(dws_vs->syscon, dws_vs->ctrl_reg,
+				   CS_MASK(dws_vs->cs_bit_offset), 0);
+
+	if (dwsmmio->rstc) {
+		reset_control_assert(dwsmmio->rstc);
+		udelay(10);
+		reset_control_deassert(dwsmmio->rstc);
+	}
+}
+
 static const struct of_device_id dw_spi_mmio_of_match[] = {
 	{ .compatible = "snps,dw-apb-ssi", .data = dw_spi_pssi_init},
 	{ .compatible = "mscc,ocelot-spi", .data = dw_spi_mscc_ocelot_init},
@@ -502,6 +545,7 @@ MODULE_DEVICE_TABLE(acpi, dw_spi_mmio_acpi_match);
 static struct platform_driver dw_spi_mmio_driver = {
 	.probe		= dw_spi_mmio_probe,
 	.remove		= dw_spi_mmio_remove,
+	.shutdown	= dw_spi_mmio_shutdown,
 	.driver		= {
 		.name	= DRIVER_NAME,
 		.of_match_table = dw_spi_mmio_of_match,
