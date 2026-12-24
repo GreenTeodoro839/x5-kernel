@@ -1199,6 +1199,7 @@ static int spinand_init_flash(struct spinand_device *spinand)
 static void spinand_mtd_resume(struct mtd_info *mtd)
 {
 	struct spinand_device *spinand = mtd_to_spinand(mtd);
+	struct nand_device *nand = mtd_to_nanddev(mtd);
 	int ret;
 
 	ret = spinand_reset_op(spinand);
@@ -1209,7 +1210,10 @@ static void spinand_mtd_resume(struct mtd_info *mtd)
 	if (ret)
 		return;
 
-	spinand_ecc_enable(spinand, false);
+	if (nand->ecc.engine && nand->ecc.engine == nand->ecc.ondie_engine)
+		spinand_ecc_enable(spinand, true);
+	else
+		spinand_ecc_enable(spinand, false);
 }
 
 static int spinand_init(struct spinand_device *spinand)

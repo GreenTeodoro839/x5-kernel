@@ -10,6 +10,7 @@
 #include <linux/err.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/reboot.h>
 #include <linux/slab.h>
 #include <linux/spi/spi.h>
 #include <linux/scatterlist.h>
@@ -35,6 +36,8 @@ struct dw_spi_mmio {
 	void           *priv;
 	struct reset_control *rstc;
 	struct dw_spi_vs *vs_priv;	/* set by dw_spi_horizon_init() */
+	struct notifier_block restart_nb;
+	bool           restart_registered;
 };
 
 #define MSCC_CPU_SYSTEM_CTRL_GENERAL_CTRL	0x24
@@ -372,6 +375,25 @@ static const struct dev_pm_ops dw_spi_mmio_pm = {
 	SET_SYSTEM_SLEEP_PM_OPS(dw_spi_mmio_suspend, dw_spi_mmio_resume)
 };
 
+static int dw_spi_mmio_restart_notify(struct notifier_block *nb,
+				      unsigned long action, void *data)
+{
+	struct dw_spi_mmio *dwsmmio = container_of(nb, struct dw_spi_mmio,
+						   restart_nb);
+	struct dw_spi_vs *dws_vs = dwsmmio->vs_priv;
+
+	/*
+	 * Emergency / panic restart path skips .shutdown(). Return the Horizon X5
+	 * syscon-routed chip-select bits to their POR value (0) using pure MMIO
+	 * without touching the NOC idle controller lock.
+	 */
+	if (dws_vs)
+		regmap_update_bits(dws_vs->syscon, dws_vs->ctrl_reg,
+				   CS_MASK(dws_vs->cs_bit_offset), 0);
+
+	return NOTIFY_DONE;
+}
+
 static int dw_spi_mmio_probe(struct platform_device *pdev)
 {
 	int (*init_func)(struct platform_device *pdev,
@@ -451,6 +473,14 @@ static int dw_spi_mmio_probe(struct platform_device *pdev)
 		goto out;
 
 	platform_set_drvdata(pdev, dwsmmio);
+
+	if (dwsmmio->vs_priv) {
+		dwsmmio->restart_nb.notifier_call = dw_spi_mmio_restart_notify;
+		dwsmmio->restart_nb.priority = 200;
+		if (!register_restart_handler(&dwsmmio->restart_nb))
+			dwsmmio->restart_registered = true;
+	}
+
 	return 0;
 
 out:
@@ -466,6 +496,9 @@ out_clk:
 static int dw_spi_mmio_remove(struct platform_device *pdev)
 {
 	struct dw_spi_mmio *dwsmmio = platform_get_drvdata(pdev);
+
+	if (dwsmmio->restart_registered)
+		unregister_restart_handler(&dwsmmio->restart_nb);
 
 	dw_spi_remove_host(&dwsmmio->dws);
 	pm_runtime_disable(&pdev->dev);

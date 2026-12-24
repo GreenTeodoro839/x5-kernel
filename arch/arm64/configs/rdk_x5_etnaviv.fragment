@@ -34,3 +34,11 @@ CONFIG_LOCALVERSION=""
 # Allow building Linux 6.1.83 with newer host cross-compilers (e.g. GCC 14)
 # without failing on newly added warnings in untouched upstream/vendor files.
 CONFIG_WERROR=n
+
+# Route DesignWare WDT pretimeout into kernel panic (CONFIG_PANIC_TIMEOUT=5)
+# so watchdog stalls prefer an orderly emergency restart over a raw SoC bite
+# that can leave Horizon X5 AON/HSIO clock domains in a half-transitioned state.
+CONFIG_WATCHDOG_SYSFS=y
+CONFIG_WATCHDOG_PRETIMEOUT_GOV=y
+CONFIG_WATCHDOG_PRETIMEOUT_GOV_PANIC=y
+CONFIG_WATCHDOG_PRETIMEOUT_DEFAULT_GOV_PANIC=y
