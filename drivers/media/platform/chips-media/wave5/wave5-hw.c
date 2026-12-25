@@ -254,19 +254,15 @@ static int wave5_vpu_firmware_command_queue_error_check(struct vpu_device *dev, 
 		reason = vpu_read_reg(dev, W5_RET_FAIL_REASON);
 		PRINT_REG_ERR(dev, reason);
 
-		/*
-		 * The fail_res argument will be either NULL or 0.
-		 * If the fail_res argument is NULL, then just return -EIO.
-		 * Otherwise, assign the reason to fail_res, so that the
-		 * calling function can use it.
-		 */
 		if (fail_res)
 			*fail_res = reason;
-		else
-			return -EIO;
 
 		if (reason == WAVE5_SYSERR_VPU_STILL_RUNNING)
 			return -EBUSY;
+		if (reason == WAVE5_SYSERR_QUEUEING_FAIL &&
+		    vpu_read_reg(dev, W5_RET_QUEUE_FAIL_REASON) == WAVE5_CMDQ_ERR_CMD_BUF_FULL)
+			return -EAGAIN;
+		return -EIO;
 	}
 	return 0;
 }

@@ -58,7 +58,7 @@
 
 //  application specific configuration
 #define VPU_ENC_TIMEOUT                 60000
-#define VPU_DEC_TIMEOUT                 60000
+#define VPU_DEC_TIMEOUT                 5000
 
 // for WAVE encoder
 #define USE_SRC_PRP_AXI         0

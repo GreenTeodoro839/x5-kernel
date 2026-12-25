@@ -200,8 +200,8 @@ static int start_encode(struct vpu_instance *inst, u32 *fail_res)
 	pic_param.code_option.encode_aud = inst->encode_aud;
 	ret = wave5_vpu_enc_start_one_frame(inst, &pic_param, fail_res);
 	if (ret) {
-		if (*fail_res == WAVE5_SYSERR_QUEUEING_FAIL)
-			return -EINVAL;
+		if (ret == -EAGAIN && *fail_res == WAVE5_SYSERR_QUEUEING_FAIL)
+			return ret;
 
 		dev_dbg(inst->dev->dev, "%s: wave5_vpu_enc_start_one_frame fail: %d\n",
 			__func__, ret);
@@ -219,7 +219,13 @@ static int start_encode(struct vpu_instance *inst, u32 *fail_res)
 				__func__);
 			return -EINVAL;
 		}
-		switch_state(inst, VPU_INST_STATE_STOP);
+		{
+			unsigned long flags;
+
+			spin_lock_irqsave(&inst->state_spinlock, flags);
+			switch_state(inst, VPU_INST_STATE_STOP);
+			spin_unlock_irqrestore(&inst->state_spinlock, flags);
+		}
 		dst_buf->vb2_buf.timestamp = src_buf->vb2_buf.timestamp;
 		v4l2_m2m_buf_done(src_buf, VB2_BUF_STATE_ERROR);
 		v4l2_m2m_buf_done(dst_buf, VB2_BUF_STATE_ERROR);
@@ -235,7 +241,7 @@ static int start_encode(struct vpu_instance *inst, u32 *fail_res)
 			v4l2_m2m_src_buf_remove_by_idx(m2m_ctx, src_buf->vb2_buf.index);
 	}
 
-	return 0;
+	return ret;
 }
 
 static void wave5_vpu_enc_finish_encode(struct vpu_instance *inst)
@@ -251,6 +257,7 @@ static void wave5_vpu_enc_finish_encode(struct vpu_instance *inst)
 		dev_dbg(inst->dev->dev,
 			"%s: vpu_enc_get_output_info fail: %d  reason: %u | info: %u\n",
 			__func__, ret, enc_output_info.error_reason, enc_output_info.warn_info);
+		wave5_vpu_finish_job_from_irq(inst);
 		return;
 	}
 
@@ -297,11 +304,11 @@ static void wave5_vpu_enc_finish_encode(struct vpu_instance *inst)
 
 		v4l2_event_queue_fh(&inst->v4l2_fh, &vpu_event_eos);
 
-		v4l2_m2m_job_finish(inst->v4l2_m2m_dev, m2m_ctx);
+		wave5_vpu_finish_job_from_irq(inst);
 	} else {
 		if (!dst_buf) {
 			dev_warn(inst->dev->dev, "No bitstream buffer.");
-			v4l2_m2m_job_finish(inst->v4l2_m2m_dev, m2m_ctx);
+			wave5_vpu_finish_job_from_irq(inst);
 			return;
 		}
 
@@ -326,7 +333,7 @@ static void wave5_vpu_enc_finish_encode(struct vpu_instance *inst)
 		dev_dbg(inst->dev->dev, "%s: frame_cycle %8u\n",
 			__func__, enc_output_info.frame_cycle);
 
-		v4l2_m2m_job_finish(inst->v4l2_m2m_dev, m2m_ctx);
+		wave5_vpu_finish_job_from_irq(inst);
 	}
 }
 
@@ -1330,11 +1337,17 @@ static int wave5_vpu_enc_start_streaming(struct vb2_queue *q, unsigned int count
 {
 	struct vpu_instance *inst = vb2_get_drv_priv(q);
 	struct v4l2_m2m_ctx *m2m_ctx = inst->v4l2_fh.m2m_ctx;
+	unsigned long flags;
 	int ret = 0;
 
 	ret = pm_runtime_resume_and_get(inst->dev->dev);
 	if (ret)
 		return ret;
+
+	spin_lock_irqsave(&inst->state_spinlock, flags);
+	inst->job_aborted = false;
+	inst->irq_finished_job = false;
+	spin_unlock_irqrestore(&inst->state_spinlock, flags);
 
 	v4l2_m2m_update_start_streaming_state(m2m_ctx, q);
 
@@ -1438,6 +1451,7 @@ static void wave5_vpu_enc_stop_streaming(struct vb2_queue *q)
 {
 	struct vpu_instance *inst = vb2_get_drv_priv(q);
 	bool check_cmd = true;
+	unsigned long flags;
 	int ret;
 
 	/*
@@ -1446,17 +1460,30 @@ static void wave5_vpu_enc_stop_streaming(struct vb2_queue *q)
 	 */
 
 	dev_dbg(inst->dev->dev, "%s: type: %u\n", __func__, q->type);
+
+	spin_lock_irqsave(&inst->state_spinlock, flags);
+	inst->job_aborted = false;
+	inst->irq_finished_job = false;
+	spin_unlock_irqrestore(&inst->state_spinlock, flags);
+
+	mutex_lock(&inst->dev->irq_lock);
+	inst->stopping = true;
+	mutex_unlock(&inst->dev->irq_lock);
+
 	ret = pm_runtime_resume_and_get(inst->dev->dev);
 	if (ret) {
 		if (q->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)
 			streamoff_output(inst, q);
 		else
 			streamoff_capture(inst, q);
-		return;
+		goto clear_stopping;
 	}
 
-	if (wave5_vpu_both_queues_are_streaming(inst))
+	if (wave5_vpu_both_queues_are_streaming(inst)) {
+		spin_lock_irqsave(&inst->state_spinlock, flags);
 		switch_state(inst, VPU_INST_STATE_STOP);
+		spin_unlock_irqrestore(&inst->state_spinlock, flags);
+	}
 
 	while (check_cmd) {
 		struct queue_status_info q_status;
@@ -1480,6 +1507,11 @@ static void wave5_vpu_enc_stop_streaming(struct vb2_queue *q)
 
 	pm_runtime_mark_last_busy(inst->dev->dev);
 	pm_runtime_put_autosuspend(inst->dev->dev);
+
+clear_stopping:
+	mutex_lock(&inst->dev->irq_lock);
+	inst->stopping = false;
+	mutex_unlock(&inst->dev->irq_lock);
 }
 
 static const struct vb2_ops wave5_vpu_enc_vb2_ops = {
@@ -1518,18 +1550,56 @@ static void wave5_vpu_enc_device_run(void *priv)
 {
 	struct vpu_instance *inst = priv;
 	struct v4l2_m2m_ctx *m2m_ctx = inst->v4l2_fh.m2m_ctx;
+	enum vpu_instance_state state;
+	unsigned long flags;
 	u32 fail_res = 0;
 	int ret = 0;
 
+	spin_lock_irqsave(&inst->state_spinlock, flags);
+	if (inst->job_aborted) {
+		inst->job_state = WAVE5_JOB_IDLE;
+		inst->job_aborted = false;
+		inst->irq_finished_job = false;
+		spin_unlock_irqrestore(&inst->state_spinlock, flags);
+		v4l2_m2m_job_finish(inst->v4l2_m2m_dev, m2m_ctx);
+		return;
+	}
+	inst->job_state = WAVE5_JOB_RUNNING;
+	inst->irq_finished_job = false;
+	state = inst->state;
+	spin_unlock_irqrestore(&inst->state_spinlock, flags);
+
 	ret = pm_runtime_resume_and_get(inst->dev->dev);
 	if (ret) {
+		spin_lock_irqsave(&inst->state_spinlock, flags);
+		inst->job_state = WAVE5_JOB_IDLE;
+		inst->job_aborted = false;
+		inst->irq_finished_job = false;
+		spin_unlock_irqrestore(&inst->state_spinlock, flags);
 		v4l2_m2m_job_finish(inst->v4l2_m2m_dev, m2m_ctx);
 		return;
 	}
 
-	switch (inst->state) {
+	if (READ_ONCE(inst->job_aborted))
+		goto finish_job_and_return;
+
+	switch (state) {
 	case VPU_INST_STATE_PIC_RUN:
 		ret = start_encode(inst, &fail_res);
+		if (ret == -EAGAIN && fail_res == WAVE5_SYSERR_QUEUEING_FAIL) {
+			struct queue_status_info q_status = { 0 };
+
+			wave5_vpu_enc_give_command(inst, ENC_GET_QUEUE_STATUS, &q_status);
+			if (!q_status.instance_queue_count && !q_status.report_queue_count) {
+				dev_dbg(inst->dev->dev,
+					"%s: command queue full with no pending job, finish job\n",
+					__func__);
+				break;
+			}
+			dev_dbg(inst->dev->dev, "%s: command queue full, leave job active\n",
+				__func__);
+			goto leave_job_active;
+		}
 		if (ret) {
 			if (ret == -EINVAL)
 				dev_err(inst->dev->dev,
@@ -1540,27 +1610,58 @@ static void wave5_vpu_enc_device_run(void *priv)
 			break;
 		}
 		dev_dbg(inst->dev->dev, "%s: leave with active job", __func__);
-		pm_runtime_mark_last_busy(inst->dev->dev);
-		pm_runtime_put_autosuspend(inst->dev->dev);
-		return;
+		goto leave_job_active;
 	default:
 		WARN(1, "Execution of a job in state %s is invalid.\n",
-		     state_to_str(inst->state));
+		     state_to_str(state));
 		break;
 	}
+
+finish_job_and_return:
+	spin_lock_irqsave(&inst->state_spinlock, flags);
+	inst->job_state = WAVE5_JOB_IDLE;
+	inst->job_aborted = false;
+	inst->irq_finished_job = false;
+	spin_unlock_irqrestore(&inst->state_spinlock, flags);
+
 	dev_dbg(inst->dev->dev, "%s: leave and finish job", __func__);
 	pm_runtime_mark_last_busy(inst->dev->dev);
 	pm_runtime_put_autosuspend(inst->dev->dev);
 	v4l2_m2m_job_finish(inst->v4l2_m2m_dev, m2m_ctx);
+	return;
+
+leave_job_active:
+	spin_lock_irqsave(&inst->state_spinlock, flags);
+	if (inst->job_aborted || inst->irq_finished_job) {
+		spin_unlock_irqrestore(&inst->state_spinlock, flags);
+		goto finish_job_and_return;
+	}
+	inst->job_state = WAVE5_JOB_WAITING_IRQ;
+	spin_unlock_irqrestore(&inst->state_spinlock, flags);
+
+	pm_runtime_mark_last_busy(inst->dev->dev);
+	pm_runtime_put_autosuspend(inst->dev->dev);
 }
 
 static void wave5_vpu_enc_job_abort(void *priv)
 {
 	struct vpu_instance *inst = priv;
 	struct v4l2_m2m_ctx *m2m_ctx = inst->v4l2_fh.m2m_ctx;
+	unsigned long flags;
+	bool finish_now = false;
 	int ret;
 
+	spin_lock_irqsave(&inst->state_spinlock, flags);
 	switch_state(inst, VPU_INST_STATE_STOP);
+	if (inst->job_state == WAVE5_JOB_WAITING_IRQ) {
+		inst->job_state = WAVE5_JOB_IDLE;
+		inst->job_aborted = false;
+		inst->irq_finished_job = false;
+		finish_now = true;
+	} else {
+		inst->job_aborted = true;
+	}
+	spin_unlock_irqrestore(&inst->state_spinlock, flags);
 
 	ret = pm_runtime_resume_and_get(inst->dev->dev);
 	if (!ret) {
@@ -1571,29 +1672,36 @@ static void wave5_vpu_enc_job_abort(void *priv)
 		pm_runtime_put_autosuspend(inst->dev->dev);
 	}
 
-	v4l2_m2m_job_finish(inst->v4l2_m2m_dev, m2m_ctx);
+	if (finish_now)
+		v4l2_m2m_job_finish(inst->v4l2_m2m_dev, m2m_ctx);
 }
 
 static int wave5_vpu_enc_job_ready(void *priv)
 {
 	struct vpu_instance *inst = priv;
 	struct v4l2_m2m_ctx *m2m_ctx = inst->v4l2_fh.m2m_ctx;
+	enum vpu_instance_state state;
+	unsigned long flags;
 
-	switch (inst->state) {
+	spin_lock_irqsave(&inst->state_spinlock, flags);
+	state = inst->state;
+	spin_unlock_irqrestore(&inst->state_spinlock, flags);
+
+	switch (state) {
 	case VPU_INST_STATE_NONE:
 		dev_dbg(inst->dev->dev, "Encoder must be open to start queueing M2M jobs!\n");
 		return false;
 	case VPU_INST_STATE_PIC_RUN:
 		if (m2m_ctx->is_draining || v4l2_m2m_num_src_bufs_ready(m2m_ctx)) {
 			dev_dbg(inst->dev->dev, "Encoder ready for a job, state: %s\n",
-				state_to_str(inst->state));
+				state_to_str(state));
 			return true;
 		}
 		fallthrough;
 	default:
 		dev_dbg(inst->dev->dev,
 			"Encoder not ready for a job, state: %s, %s draining, %d src bufs ready\n",
-			state_to_str(inst->state), m2m_ctx->is_draining ? "is" : "is not",
+			state_to_str(state), m2m_ctx->is_draining ? "is" : "is not",
 			v4l2_m2m_num_src_bufs_ready(m2m_ctx));
 		break;
 	}
@@ -1622,6 +1730,8 @@ static int wave5_vpu_open_enc(struct file *filp)
 	inst->dev = dev;
 	inst->type = VPU_INST_TYPE_ENC;
 	inst->ops = &wave5_vpu_enc_inst_ops;
+
+	spin_lock_init(&inst->state_spinlock);
 
 	inst->codec_info = kzalloc(sizeof(*inst->codec_info), GFP_KERNEL);
 	if (!inst->codec_info)

@@ -770,6 +770,12 @@ struct vpu_device {
 
 struct vpu_instance;
 
+enum wave5_job_state {
+	WAVE5_JOB_IDLE,
+	WAVE5_JOB_RUNNING,
+	WAVE5_JOB_WAITING_IRQ,
+};
+
 struct vpu_instance_ops {
 	void (*finish_process)(struct vpu_instance *inst);
 };
@@ -792,7 +798,10 @@ struct vpu_instance {
 	enum vpu_instance_state state;
 	enum vpu_instance_type type;
 	const struct vpu_instance_ops *ops;
-	spinlock_t state_spinlock; /* This protects the instance state */
+	spinlock_t state_spinlock; /* Protects instance state and job lifecycle */
+	enum wave5_job_state job_state;
+	bool job_aborted;
+	bool irq_finished_job;
 
 	enum wave_std std;
 	s32 id;
@@ -814,6 +823,7 @@ struct vpu_instance {
 	bool nv21;
 	bool eos;
 	bool closing;
+	bool stopping;
 	struct vpu_buf bitstream_vbuf;
 	dma_addr_t last_rd_ptr;
 	size_t remaining_consumed_bytes;

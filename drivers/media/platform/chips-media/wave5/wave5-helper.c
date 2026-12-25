@@ -42,8 +42,10 @@ void wave5_cleanup_instance(struct vpu_instance *inst)
 	    inst->dev->product_code != WAVE515_CODE)
 		wave5_vdi_free_sram(inst->dev);
 
-	for (i = 0; i < inst->fbc_buf_count; i++)
-		wave5_vpu_dec_reset_framebuffer(inst, i);
+	for (i = 0; i < MAX_REG_FRAME; i++) {
+		if (inst->frame_vbuf[i].size)
+			wave5_vpu_dec_reset_framebuffer(inst, i);
+	}
 
 	wave5_vdi_free_dma_memory(inst->dev, &inst->bitstream_vbuf);
 	v4l2_ctrl_handler_free(&inst->v4l2_ctrl_hdl);
@@ -69,9 +71,15 @@ int wave5_vpu_release_device(struct file *filp,
 	 * wave5_vpu_open_{dec,enc}() so X5_VIDEO and vpu_iommu stay powered
 	 * throughout active jobs, SIGKILL teardown, and DMA cleanup.
 	 */
+	mutex_lock(&dev->dev_lock);
 	mutex_lock(&dev->irq_lock);
 	inst->closing = true;
 	mutex_unlock(&dev->irq_lock);
+
+	v4l2_m2m_streamoff(filp, inst->v4l2_fh.m2m_ctx,
+			   V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
+	v4l2_m2m_streamoff(filp, inst->v4l2_fh.m2m_ctx,
+			   V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
 
 	v4l2_m2m_ctx_release(inst->v4l2_fh.m2m_ctx);
 
@@ -90,6 +98,7 @@ int wave5_vpu_release_device(struct file *filp,
 	if (list_empty(&dev->instances))
 		pm_runtime_dont_use_autosuspend(dev->dev);
 	mutex_unlock(&dev->irq_lock);
+	mutex_unlock(&dev->dev_lock);
 
 	wave5_cleanup_instance(inst);
 	pm_runtime_mark_last_busy(dev->dev);
@@ -233,6 +242,26 @@ void wave5_return_bufs(struct vb2_queue *q, u32 state)
 		v4l2_ctrl_request_complete(vbuf->vb2_buf.req_obj.req, &v4l2_ctrl_hdl);
 		v4l2_m2m_buf_done(vbuf, state);
 	}
+}
+
+void wave5_vpu_finish_job_from_irq(struct vpu_instance *inst)
+{
+	struct v4l2_m2m_ctx *m2m_ctx = inst->v4l2_fh.m2m_ctx;
+	unsigned long flags;
+	bool finish_job = false;
+
+	spin_lock_irqsave(&inst->state_spinlock, flags);
+	if (inst->job_state == WAVE5_JOB_WAITING_IRQ) {
+		inst->job_state = WAVE5_JOB_IDLE;
+		inst->irq_finished_job = false;
+		finish_job = true;
+	} else if (inst->job_state == WAVE5_JOB_RUNNING) {
+		inst->irq_finished_job = true;
+	}
+	spin_unlock_irqrestore(&inst->state_spinlock, flags);
+
+	if (finish_job)
+		v4l2_m2m_job_finish(inst->v4l2_m2m_dev, m2m_ctx);
 }
 
 void wave5_update_pix_fmt(struct v4l2_pix_format_mplane *pix_mp,
