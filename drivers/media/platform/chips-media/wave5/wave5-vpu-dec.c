@@ -111,7 +111,7 @@ static int switch_state(struct vpu_instance *inst, enum vpu_instance_state state
 	case VPU_INST_STATE_NONE:
 		break;
 	case VPU_INST_STATE_OPEN:
-		if (inst->state != VPU_INST_STATE_NONE)
+		if (inst->state != VPU_INST_STATE_NONE && inst->state != VPU_INST_STATE_STOP)
 			goto invalid_state_switch;
 		goto valid_state_switch;
 	case VPU_INST_STATE_INIT_SEQ:
@@ -119,7 +119,7 @@ static int switch_state(struct vpu_instance *inst, enum vpu_instance_state state
 			goto invalid_state_switch;
 		goto valid_state_switch;
 	case VPU_INST_STATE_PIC_RUN:
-		if (inst->state != VPU_INST_STATE_INIT_SEQ)
+		if (inst->state != VPU_INST_STATE_INIT_SEQ && inst->state != VPU_INST_STATE_STOP)
 			goto invalid_state_switch;
 		goto valid_state_switch;
 	case VPU_INST_STATE_STOP:
@@ -983,6 +983,34 @@ static int wave5_vpu_dec_queue_setup(struct vb2_queue *q, unsigned int *num_buff
 	return 0;
 }
 
+static void wave5_vpu_dec_clear_display_flags(struct vpu_instance *inst)
+{
+	struct v4l2_m2m_ctx *m2m_ctx = inst->v4l2_fh.m2m_ctx;
+	DECLARE_BITMAP(ready_dst, VIDEO_MAX_FRAME);
+	struct v4l2_m2m_buffer *buf;
+	unsigned long flags;
+	unsigned int i;
+	int ret;
+
+	bitmap_zero(ready_dst, VIDEO_MAX_FRAME);
+	spin_lock_irqsave(&m2m_ctx->cap_q_ctx.rdy_spinlock, flags);
+	v4l2_m2m_for_each_dst_buf(m2m_ctx, buf) {
+		unsigned int idx = buf->vb.vb2_buf.index;
+
+		if (idx < VIDEO_MAX_FRAME)
+			__set_bit(idx, ready_dst);
+	}
+	spin_unlock_irqrestore(&m2m_ctx->cap_q_ctx.rdy_spinlock, flags);
+
+	for_each_set_bit(i, ready_dst, VIDEO_MAX_FRAME) {
+		ret = wave5_vpu_dec_clr_disp_flag(inst, i);
+		if (ret)
+			dev_dbg(inst->dev->dev,
+				"%s: Clearing display flag of buf index: %u, fail: %d\n",
+				__func__, i, ret);
+	}
+}
+
 static int wave5_prepare_fb(struct vpu_instance *inst)
 {
 	int linear_num;
@@ -990,10 +1018,8 @@ static int wave5_prepare_fb(struct vpu_instance *inst)
 	int fb_stride = 0, fb_height = 0;
 	int luma_size, chroma_size;
 	int ret, i;
-	struct v4l2_m2m_buffer *buf;
 	struct v4l2_m2m_ctx *m2m_ctx = inst->v4l2_fh.m2m_ctx;
 	u32 bitdepth = inst->codec_info->dec_info.initial_info.luma_bitdepth;
-	DECLARE_BITMAP(ready_dst, VIDEO_MAX_FRAME);
 	unsigned long flags;
 
 	switch (bitdepth) {
@@ -1109,6 +1135,11 @@ static int wave5_prepare_fb(struct vpu_instance *inst)
 		goto free_framebuffers;
 	}
 
+	spin_lock_irqsave(&inst->state_spinlock, flags);
+	inst->fbs_registered = true;
+	inst->needs_reallocation = false;
+	spin_unlock_irqrestore(&inst->state_spinlock, flags);
+
 	/*
 	 * Mark all frame buffers as out of display, to avoid using them before
 	 * the application have them queued.
@@ -1122,23 +1153,7 @@ static int wave5_prepare_fb(struct vpu_instance *inst)
 		}
 	}
 
-	bitmap_zero(ready_dst, VIDEO_MAX_FRAME);
-	spin_lock_irqsave(&m2m_ctx->cap_q_ctx.rdy_spinlock, flags);
-	v4l2_m2m_for_each_dst_buf(m2m_ctx, buf) {
-		unsigned int idx = buf->vb.vb2_buf.index;
-
-		if (idx < VIDEO_MAX_FRAME)
-			__set_bit(idx, ready_dst);
-	}
-	spin_unlock_irqrestore(&m2m_ctx->cap_q_ctx.rdy_spinlock, flags);
-
-	for_each_set_bit(i, ready_dst, VIDEO_MAX_FRAME) {
-		ret = wave5_vpu_dec_clr_disp_flag(inst, i);
-		if (ret)
-			dev_dbg(inst->dev->dev,
-				"%s: Clearing display flag of buf index: %u, fail: %d\n",
-				__func__, i, ret);
-	}
+	wave5_vpu_dec_clear_display_flags(inst);
 
 	return 0;
 
@@ -1382,7 +1397,10 @@ static int wave5_vpu_dec_start_streaming(struct vb2_queue *q, unsigned int count
 {
 	struct vpu_instance *inst = vb2_get_drv_priv(q);
 	struct v4l2_m2m_ctx *m2m_ctx = inst->v4l2_fh.m2m_ctx;
+	struct dec_info *dec_info = &inst->codec_info->dec_info;
+	struct vb2_queue *dst_vq = v4l2_m2m_get_dst_vq(m2m_ctx);
 	unsigned long flags;
+	bool clear_disp_flags = false;
 	int ret = 0;
 
 	dev_dbg(inst->dev->dev, "%s: type: %u\n", __func__, q->type);
@@ -1397,34 +1415,85 @@ static int wave5_vpu_dec_start_streaming(struct vb2_queue *q, unsigned int count
 
 	v4l2_m2m_update_start_streaming_state(m2m_ctx, q);
 
-	if (q->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE && inst->state == VPU_INST_STATE_NONE) {
-		struct dec_open_param open_param;
+	if (q->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
+		if (inst->state == VPU_INST_STATE_NONE) {
+			struct dec_open_param open_param;
 
-		memset(&open_param, 0, sizeof(struct dec_open_param));
+			v4l2_m2m_clear_state(m2m_ctx);
+			vb2_clear_last_buffer_dequeued(dst_vq);
+			inst->eos = false;
 
-		ret = wave5_vpu_dec_allocate_ring_buffer(inst);
-		if (ret)
-			goto return_buffers;
+			memset(&open_param, 0, sizeof(struct dec_open_param));
 
-		open_param.bitstream_buffer = inst->bitstream_vbuf.daddr;
-		open_param.bitstream_buffer_size = inst->bitstream_vbuf.size;
+			ret = wave5_vpu_dec_allocate_ring_buffer(inst);
+			if (ret)
+				goto return_buffers;
 
-		ret = wave5_vpu_dec_open(inst, &open_param);
-		if (ret) {
-			dev_dbg(inst->dev->dev, "%s: decoder opening, fail: %d\n",
-				__func__, ret);
-			goto free_bitstream_vbuf;
+			open_param.bitstream_buffer = inst->bitstream_vbuf.daddr;
+			open_param.bitstream_buffer_size = inst->bitstream_vbuf.size;
+
+			ret = wave5_vpu_dec_open(inst, &open_param);
+			if (ret) {
+				dev_dbg(inst->dev->dev, "%s: decoder opening, fail: %d\n",
+					__func__, ret);
+				goto free_bitstream_vbuf;
+			}
+
+			ret = switch_state(inst, VPU_INST_STATE_OPEN);
+			if (ret)
+				goto free_bitstream_vbuf;
+		} else if (inst->state == VPU_INST_STATE_STOP) {
+			spin_lock_irqsave(&inst->state_spinlock, flags);
+			if (!dec_info->initial_info_obtained) {
+				v4l2_m2m_clear_state(m2m_ctx);
+				vb2_clear_last_buffer_dequeued(dst_vq);
+				inst->eos = false;
+				ret = switch_state(inst, VPU_INST_STATE_OPEN);
+			} else if (inst->needs_reallocation && inst->fbs_registered) {
+				/*
+				 * Resolution change pending: keep the decoder stopped
+				 * until CAPTURE reallocates the frame buffers.
+				 */
+			} else if (inst->fbs_registered &&
+				   m2m_ctx->cap_q_ctx.q.streaming) {
+				/*
+				 * Mid-stream seek with CAPTURE still streaming and
+				 * frame buffers already registered: resume decoding
+				 * directly without re-running wave5_prepare_fb().
+				 */
+				v4l2_m2m_clear_state(m2m_ctx);
+				vb2_clear_last_buffer_dequeued(dst_vq);
+				inst->eos = false;
+				ret = switch_state(inst, VPU_INST_STATE_PIC_RUN);
+				clear_disp_flags = !ret;
+			} else {
+				v4l2_m2m_clear_state(m2m_ctx);
+				vb2_clear_last_buffer_dequeued(dst_vq);
+				inst->eos = false;
+				ret = switch_state(inst, VPU_INST_STATE_INIT_SEQ);
+			}
+			spin_unlock_irqrestore(&inst->state_spinlock, flags);
+			if (ret)
+				goto return_buffers;
 		}
-
-		ret = switch_state(inst, VPU_INST_STATE_OPEN);
-		if (ret)
-			goto free_bitstream_vbuf;
 	} else if (q->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
-		if (inst->state == VPU_INST_STATE_STOP)
-			ret = switch_state(inst, VPU_INST_STATE_INIT_SEQ);
+		spin_lock_irqsave(&inst->state_spinlock, flags);
+		if (inst->state == VPU_INST_STATE_STOP) {
+			if (inst->fbs_registered && !inst->needs_reallocation) {
+				ret = switch_state(inst, VPU_INST_STATE_PIC_RUN);
+				clear_disp_flags = !ret;
+			} else {
+				ret = switch_state(inst, VPU_INST_STATE_INIT_SEQ);
+			}
+		}
+		spin_unlock_irqrestore(&inst->state_spinlock, flags);
 		if (ret)
 			goto return_buffers;
 	}
+
+	if (clear_disp_flags)
+		wave5_vpu_dec_clear_display_flags(inst);
+
 	pm_runtime_mark_last_busy(inst->dev->dev);
 	pm_runtime_put_autosuspend(inst->dev->dev);
 	return ret;
@@ -1442,8 +1511,13 @@ static int streamoff_output(struct vb2_queue *q)
 	struct vpu_instance *inst = vb2_get_drv_priv(q);
 	struct v4l2_m2m_ctx *m2m_ctx = inst->v4l2_fh.m2m_ctx;
 	struct vb2_v4l2_buffer *buf;
+	unsigned long flags;
 	int ret;
 	dma_addr_t new_rd_ptr;
+
+	spin_lock_irqsave(&inst->state_spinlock, flags);
+	switch_state(inst, VPU_INST_STATE_STOP);
+	spin_unlock_irqrestore(&inst->state_spinlock, flags);
 
 	while ((buf = v4l2_m2m_src_buf_remove(m2m_ctx))) {
 		dev_dbg(inst->dev->dev, "%s: (Multiplanar) buf type %4u | index %4u\n",
@@ -1460,10 +1534,26 @@ static int streamoff_output(struct vb2_queue *q)
 	inst->last_rd_ptr = new_rd_ptr;
 	inst->codec_info->dec_info.stream_rd_ptr = new_rd_ptr;
 	inst->codec_info->dec_info.stream_wr_ptr = new_rd_ptr;
+	inst->remaining_consumed_bytes = 0;
+
+	/*
+	 * job_abort() sets EOS on the firmware before the flush; clear it so
+	 * that the next OUTPUT stream is decoded normally.
+	 */
+	ret = wave5_vpu_dec_clear_stream_end(inst);
+	if (ret)
+		dev_warn(inst->dev->dev,
+			 "Clearing EOS for the bitstream, fail: %d\n", ret);
+
+	/*
+	 * The capture queue may still be streaming across STREAMOFF/STREAMON
+	 * of OUTPUT. Re-arm its queued buffers after W5_FLUSH_INSTANCE so the
+	 * firmware can output decoded frames after the seek.
+	 */
+	if (inst->fbs_registered)
+		wave5_vpu_dec_clear_display_flags(inst);
 
 	if (v4l2_m2m_has_stopped(m2m_ctx)) {
-		unsigned long flags;
-
 		spin_lock_irqsave(&inst->state_spinlock, flags);
 		send_eos_event(inst);
 		spin_unlock_irqrestore(&inst->state_spinlock, flags);
@@ -1480,6 +1570,8 @@ static int streamoff_capture(struct vb2_queue *q)
 	struct vpu_instance *inst = vb2_get_drv_priv(q);
 	struct v4l2_m2m_ctx *m2m_ctx = inst->v4l2_fh.m2m_ctx;
 	struct vb2_v4l2_buffer *buf;
+	unsigned long flags;
+	bool reset_fbs;
 	unsigned int i;
 	int ret = 0;
 
@@ -1503,9 +1595,16 @@ static int streamoff_capture(struct vb2_queue *q)
 		v4l2_m2m_buf_done(buf, VB2_BUF_STATE_ERROR);
 	}
 
-	if (inst->needs_reallocation) {
+	spin_lock_irqsave(&inst->state_spinlock, flags);
+	reset_fbs = inst->needs_reallocation;
+	spin_unlock_irqrestore(&inst->state_spinlock, flags);
+
+	if (reset_fbs) {
 		wave5_vpu_dec_give_command(inst, DEC_RESET_FRAMEBUF_INFO, NULL);
+		spin_lock_irqsave(&inst->state_spinlock, flags);
 		inst->needs_reallocation = false;
+		inst->fbs_registered = false;
+		spin_unlock_irqrestore(&inst->state_spinlock, flags);
 	}
 
 	if (v4l2_m2m_has_stopped(m2m_ctx)) {

@@ -441,6 +441,18 @@ int wave5_vpu_dec_update_bitstream_buffer(struct vpu_instance *inst, size_t size
 	return ret;
 }
 
+int wave5_vpu_dec_clear_stream_end(struct vpu_instance *inst)
+{
+	struct vpu_device *vpu_dev = inst->dev;
+	int ret;
+
+	mutex_lock(&vpu_dev->hw_lock);
+	ret = wave5_vpu_dec_set_bitstream_flag(inst, false);
+	mutex_unlock(&vpu_dev->hw_lock);
+
+	return ret;
+}
+
 int wave5_vpu_dec_start_one_frame(struct vpu_instance *inst, u32 *res_fail)
 {
 	struct dec_info *p_dec_info = &inst->codec_info->dec_info;
