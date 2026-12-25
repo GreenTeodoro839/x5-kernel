@@ -51,6 +51,7 @@ struct etnaviv_gem_object {
 
 	/* cache maintenance */
 	u32 last_cpu_prep_op;
+	bool cpu_prep_done;
 
 	struct etnaviv_gem_userptr userptr;
 };

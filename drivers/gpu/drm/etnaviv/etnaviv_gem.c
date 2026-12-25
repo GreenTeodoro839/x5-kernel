@@ -397,7 +397,8 @@ int etnaviv_gem_cpu_prep(struct drm_gem_object *obj, u32 op,
 	if (etnaviv_obj->flags & ETNA_BO_CACHED) {
 		dma_sync_sgtable_for_cpu(dev->dev, etnaviv_obj->sgt,
 					 etnaviv_op_to_dma_dir(op));
-		etnaviv_obj->last_cpu_prep_op = op;
+		WRITE_ONCE(etnaviv_obj->last_cpu_prep_op, op);
+		WRITE_ONCE(etnaviv_obj->cpu_prep_done, true);
 	}
 
 	return 0;
@@ -409,11 +410,25 @@ int etnaviv_gem_cpu_fini(struct drm_gem_object *obj)
 	struct etnaviv_gem_object *etnaviv_obj = to_etnaviv_bo(obj);
 
 	if (etnaviv_obj->flags & ETNA_BO_CACHED) {
-		/* fini without a prep is almost certainly a userspace error */
-		WARN_ON(etnaviv_obj->last_cpu_prep_op == 0);
+		/*
+		 * Fini without a successful prep is a userspace error and
+		 * must never reach the sync below: the sg_table is created
+		 * when the pages are first pinned (by etnaviv_gem_cpu_prep()
+		 * or by a CPU mapping), so a buffer that was never accessed
+		 * can have sgt == NULL.
+		 */
+		if (!READ_ONCE(etnaviv_obj->cpu_prep_done)) {
+			dev_warn_ratelimited(dev->dev,
+				"GEM_CPU_FINI without GEM_CPU_PREP by %s(%d): size=%zu flags=%#x sgt=%d\n",
+				current->comm, current->pid,
+				etnaviv_obj->base.size, etnaviv_obj->flags,
+				!!etnaviv_obj->sgt);
+			return -EINVAL;
+		}
 		dma_sync_sgtable_for_device(dev->dev, etnaviv_obj->sgt,
-			etnaviv_op_to_dma_dir(etnaviv_obj->last_cpu_prep_op));
-		etnaviv_obj->last_cpu_prep_op = 0;
+			etnaviv_op_to_dma_dir(READ_ONCE(etnaviv_obj->last_cpu_prep_op)));
+		WRITE_ONCE(etnaviv_obj->last_cpu_prep_op, 0);
+		WRITE_ONCE(etnaviv_obj->cpu_prep_done, false);
 	}
 
 	return 0;
