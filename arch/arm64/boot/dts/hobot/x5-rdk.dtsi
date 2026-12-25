@@ -859,6 +859,18 @@ the following ports need to be deleted */
 	status = "okay";
 };
 
+&reserved_memory {
+	/* 512 MiB low-4G CMA pool for the Wave5 VPU */
+	vpu_cma: vpu-cma {
+		compatible = "shared-dma-pool";
+		reusable;
+		size = <0x0 0x20000000>;
+		alignment = <0x0 0x00400000>;
+		alloc-ranges = <0x0 0x80000000 0x0 0x80000000>;
+	};
+};
+
 &vpu_v4l2 {
 	status = "okay";
+	memory-region = <&vpu_cma>;
 };

@@ -6,6 +6,7 @@
  */
 #include <linux/kernel.h>
 #include <linux/module.h>
+#include <linux/of_reserved_mem.h>
 #include <linux/platform_device.h>
 #include <linux/clk.h>
 #include <linux/firmware.h>
@@ -291,6 +292,12 @@ static int wave5_vpu_probe(struct platform_device *pdev)
 
 	dev->sram_size = match_data->sram_size;
 
+	ret = of_reserved_mem_device_init(&pdev->dev);
+	if (ret && ret != -ENODEV)
+		dev_warn(&pdev->dev,
+			 "failed to assign reserved memory: %d, using default CMA\n",
+			 ret);
+
 	dev->product_code = wave5_vdi_read_register(dev, VPU_PRODUCT_CODE_REGISTER);
 	ret = wave5_vdi_init(&pdev->dev);
 	if (ret < 0) {
@@ -383,6 +390,7 @@ err_clk_dis:
 	clk_bulk_disable_unprepare(dev->num_clks, dev->clks);
 err_reset_assert:
 	reset_control_assert(dev->resets);
+	of_reserved_mem_device_release(&pdev->dev);
 
 	return ret;
 }
@@ -434,6 +442,7 @@ static int wave5_vpu_remove(struct platform_device *pdev)
 		devm_free_irq(&pdev->dev, dev->irq, dev);
 
 	wave5_vdi_release(&pdev->dev);
+	of_reserved_mem_device_release(&pdev->dev);
 
 	pm_runtime_disable(&pdev->dev);
 	pm_runtime_set_suspended(&pdev->dev);
