@@ -21,11 +21,12 @@ CONFIG_DRM_ETNAVIV_THERMAL=y
 # and the GPU device tree node now only carries the etnaviv compatible.
 CONFIG_VS_GC8000L=n
 
-# Disable out-of-tree camsys/vpf glue in vs_drm and gc820 n2d (requires external
-# hobot-camera headers not present in standalone x5-kernel builds; dc_get_all_devices()
-# in vs_dc.c skips the unbound N2D aux node when GC_PROC_SUPPORT is disabled).
-CONFIG_VERISILICON_GC_PROC_SUPPORT=n
-CONFIG_HOBOT_VIO_N2D=n
+# Vendor GC820 Nano2D driver + N2D display plane processing in vs_drm (built via
+# the out-of-tree x5-drv-camsys symlink at drivers/media/platform/horizon/camsys).
+# Enables BT.1120 chroma alignment and low-bandwidth NV12 scanout on DC8000Nano,
+# while GC8000L 3D stays on etnaviv (CONFIG_VS_GC8000L=n above).
+CONFIG_HOBOT_VIO_N2D=m
+CONFIG_VERISILICON_GC_PROC_SUPPORT=y
 
 # Keep the release string at "6.1.83" so out-of-tree modules built for the
 # running board kernel keep a matching vermagic.
