@@ -7230,9 +7230,10 @@ err_mdio_reg:
  * hobot_eth_mac_from_soc_uid
  * @mac: output buffer of ETH_ALEN bytes
  * Description: derive a stable locally administered MAC address from the
- * per-chip "soc_uid" property of the "hobot,boardinfo" node, which U-Boot
- * fills with the chip unique eFuse UID. The DT placeholder is an all-zero
- * string and must be rejected, otherwise every board would collide.
+ * per-chip eFuse UID populated by U-Boot in the "hobot,boardinfo" node.
+ * On RDK X5 U-Boot writes the 128-bit UID into the "socuid" property (often
+ * with a trailing newline), while the static DTS placeholder is an all-zero
+ * "soc_uid" string that must be rejected so boards never collide.
  * Return: true when a valid MAC address was derived.
  */
 static bool hobot_eth_mac_from_soc_uid(u8 *mac)
@@ -7240,43 +7241,59 @@ static bool hobot_eth_mac_from_soc_uid(u8 *mac)
 	static const siphash_key_t key = {
 		.key = { 0x484f424f54455835ULL, 0x4d41434445524956ULL },
 	};
+	static const char *const props[] = { "socuid", "soc_uid" };
 	struct device_node *np;
-	const char *uid;
-	const char *p;
-	bool has_nonzero = false;
 	bool valid = false;
-	u64 hash;
-	s32 i;
+	size_t idx;
 
 	np = of_find_compatible_node(NULL, NULL, "hobot,boardinfo");
 	if (NULL == np)
 		return false;
 
-	if (0 != of_property_read_string(np, "soc_uid", &uid) || NULL == uid)
-		goto out_put;
+	for (idx = 0; idx < ARRAY_SIZE(props); idx++) {
+		const char *uid = NULL;
+		const char *p, *end;
+		size_t len;
+		bool has_nonzero = false;
+		bool hex_ok = true;
+		u64 hash;
+		s32 i;
 
-	p = uid;
-	if ('0' == p[0] && ('x' == p[1] || 'X' == p[1]))
-		p += 2;
+		if (0 != of_property_read_string(np, props[idx], &uid) ||
+		    NULL == uid)
+			continue;
 
-	/* Reject empty, non-hex, or all-zero placeholder UIDs. */
-	for (; '\0' != *p; p++) {
-		if (!isxdigit((unsigned char)*p))
-			goto out_put;
-		if ('0' != *p)
-			has_nonzero = true;
+		len = strlen(uid);
+		while (len > 0U && isspace((unsigned char)uid[len - 1U]))
+			len--;
+
+		end = uid + len;
+		p = uid;
+		if (len >= 2U && '0' == p[0] && ('x' == p[1] || 'X' == p[1]))
+			p += 2;
+
+		/* Reject empty, non-hex, or all-zero placeholder UIDs. */
+		for (; p < end; p++) {
+			if (!isxdigit((unsigned char)*p)) {
+				hex_ok = false;
+				break;
+			}
+			if ('0' != *p)
+				has_nonzero = true;
+		}
+		if (!hex_ok || !has_nonzero)
+			continue;
+
+		hash = siphash(uid, len, &key);
+		for (i = 0; i < (s32)ETH_ALEN; i++)
+			mac[i] = (u8)(hash >> (i * 8));
+
+		mac[0] = (mac[0] & (u8)~0x01) | 0x02;	/* clear multicast bit, set local assignment bit (IEEE802) */
+		valid = is_valid_ether_addr(mac);
+		if (valid)
+			break;
 	}
-	if (!has_nonzero)
-		goto out_put;
 
-	hash = siphash(uid, strlen(uid), &key);
-	for (i = 0; i < (s32)ETH_ALEN; i++)
-		mac[i] = (u8)(hash >> (i * 8));
-
-	mac[0] = (mac[0] & (u8)~0x01) | 0x02;	/* clear multicast bit, set local assignment bit (IEEE802) */
-	valid = is_valid_ether_addr(mac);
-
-out_put:
 	of_node_put(np);
 	return valid;
 }
