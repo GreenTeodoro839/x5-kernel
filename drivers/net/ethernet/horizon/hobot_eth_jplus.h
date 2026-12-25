@@ -259,7 +259,8 @@ struct dma_features {
 struct mac_resource {
 	void __iomem *addr;
 	void __iomem *addr_sub;
-	const char *mac;
+	u8 mac[ETH_ALEN];
+	bool mac_valid;
 	s32 irq;
 	s32 wol_irq;
 };

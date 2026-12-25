@@ -28,9 +28,13 @@
 #include <linux/bitrev.h>
 #include <linux/crc32.h>
 #include <linux/interrupt.h>
+#include <linux/ctype.h>
+#include <linux/of.h>
 #include <linux/of_net.h>
 #include <linux/of_address.h>
 #include <linux/of_mdio.h>
+#include <linux/siphash.h>
+#include <linux/string.h>
 #include <linux/tcp.h>
 #include <linux/gpio/consumer.h>
 #include <linux/reset.h>
@@ -718,11 +722,11 @@ static void get_axi_cfg_dt(struct device_node *np, struct plat_config_data *plat
 /**
  * eth_probe_config_dt
  * @pdev: platform_device struct poniter
- * @mac: mac address
+ * @mac_res: mac_resource struct pointer, DT MAC address is stored here
  * Description: get config from device tree
  * Return: >0:struct plat_config_data; <0:error
  */
-static struct plat_config_data *eth_probe_config_dt(struct platform_device *pdev, const char **mac)
+static struct plat_config_data *eth_probe_config_dt(struct platform_device *pdev, struct mac_resource *mac_res)
 {
 	struct device_node *np = pdev->dev.of_node;
 	struct plat_config_data *plat;
@@ -735,10 +739,9 @@ static struct plat_config_data *eth_probe_config_dt(struct platform_device *pdev
 		err_ptr = ERR_PTR(-ENOMEM);
 		goto err_kalloc;
 	}
-	ret = of_get_mac_address(np, (u8 *)*mac);
-	if (!ret) {
-		*mac = NULL;
-	}
+	if (!of_get_mac_address(np, mac_res->mac) &&
+	    is_valid_ether_addr(mac_res->mac))
+		mac_res->mac_valid = true;
 
 	of_get_phy_mode(np, (phy_interface_t *)&plat->interface);
 
@@ -7224,6 +7227,62 @@ err_mdio_reg:
 
 
 /**
+ * hobot_eth_mac_from_soc_uid
+ * @mac: output buffer of ETH_ALEN bytes
+ * Description: derive a stable locally administered MAC address from the
+ * per-chip "soc_uid" property of the "hobot,boardinfo" node, which U-Boot
+ * fills with the chip unique eFuse UID. The DT placeholder is an all-zero
+ * string and must be rejected, otherwise every board would collide.
+ * Return: true when a valid MAC address was derived.
+ */
+static bool hobot_eth_mac_from_soc_uid(u8 *mac)
+{
+	static const siphash_key_t key = {
+		.key = { 0x484f424f54455835ULL, 0x4d41434445524956ULL },
+	};
+	struct device_node *np;
+	const char *uid;
+	const char *p;
+	bool has_nonzero = false;
+	bool valid = false;
+	u64 hash;
+	s32 i;
+
+	np = of_find_compatible_node(NULL, NULL, "hobot,boardinfo");
+	if (NULL == np)
+		return false;
+
+	if (0 != of_property_read_string(np, "soc_uid", &uid) || NULL == uid)
+		goto out_put;
+
+	p = uid;
+	if ('0' == p[0] && ('x' == p[1] || 'X' == p[1]))
+		p += 2;
+
+	/* Reject empty, non-hex, or all-zero placeholder UIDs. */
+	for (; '\0' != *p; p++) {
+		if (!isxdigit((unsigned char)*p))
+			goto out_put;
+		if ('0' != *p)
+			has_nonzero = true;
+	}
+	if (!has_nonzero)
+		goto out_put;
+
+	hash = siphash(uid, strlen(uid), &key);
+	for (i = 0; i < (s32)ETH_ALEN; i++)
+		mac[i] = (u8)(hash >> (i * 8));
+
+	mac[0] = (mac[0] & (u8)~0x01) | 0x02;	/* clear multicast bit, set local assignment bit (IEEE802) */
+	valid = is_valid_ether_addr(mac);
+
+out_put:
+	of_node_put(np);
+	return valid;
+}
+
+
+/**
  * eth_drv_probe
  * @device: device pointer
  * @plat_dat: platform data pointer
@@ -7254,19 +7313,22 @@ static s32 eth_drv_probe(struct device *device, struct plat_config_data *plat_da
 	priv->ndev->base_addr = (unsigned long)mac_res->addr;
 	priv->ndev->irq = mac_res->irq;
 	priv->wol_irq = mac_res->wol_irq;
-	if (!IS_ERR_OR_NULL(mac_res->mac)) {
-		eth_hw_addr_set(ndev,mac_res->mac);
-	} else 	{
-		get_random_bytes(mac_addr, ETH_ALEN);
-		mac_addr[0] &= ~SZ_1;		/* clear multicast bit */ /*PRQA S 1851, 4434, 4532*/
-		mac_addr[0] |= SZ_2;		/* set local assignment bit (IEEE802) */ /*PRQA S 1861*/
+	if (mac_res->mac_valid) {
+		eth_hw_addr_set(ndev, mac_res->mac);
+		netdev_info(ndev, "using MAC address from device tree: %pM\n",
+				ndev->dev_addr);
+	} else if (hobot_eth_mac_from_soc_uid(mac_addr)) {
+		/* Keep NET_ADDR_PERM: a persistent policy would otherwise replace
+		 * it with a machine-id address shared by all boards of an image.
+		 */
 		eth_hw_addr_set(ndev, mac_addr);
-
-		netdev_info(ndev, "(using random mac adress)\n");
+		netdev_info(ndev, "using deterministic MAC derived from soc_uid: %pM\n",
+				ndev->dev_addr);
+	} else {
+		eth_hw_addr_random(ndev);
+		netdev_info(ndev, "using random MAC address: %pM\n",
+				ndev->dev_addr);
 	}
-
-	netdev_info(ndev, "devicec MAC addr %pM\n",
-			ndev->dev_addr);
 
 	set_umac_addr(priv->ioaddr, ndev->dev_addr, 0);
 
@@ -7434,7 +7496,7 @@ static s32 eth_probe(struct platform_device *pdev)
 		dev_dbg(&pdev->dev, "get platform resources err\n"); /*PRQA S 1294, 0685*/
 		goto err_dt;
 	}
-	plat_dat = eth_probe_config_dt(pdev, &mac_res.mac);
+	plat_dat = eth_probe_config_dt(pdev, &mac_res);
 	if (IS_ERR((void *)plat_dat)) {
 		ret = PTR_ERR((void *)plat_dat);/*PRQA S 4460*/
 		goto err_dt;
