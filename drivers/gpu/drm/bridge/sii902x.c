@@ -46,14 +46,8 @@
 #define SII902X_TPI_AVI_IN_FORMAT		0x9
 #define SII902X_TPI_AVI_INPUT_BITMODE_12BIT	BIT(7)
 #define SII902X_TPI_AVI_INPUT_DITHER		BIT(6)
-/*
- * TPI 0x09[3:2] controls Input Video Range Expansion (16-235 -> 0-255):
- *   00 = Auto-selected (ON for YCbCr, OFF for RGB)
- *   01 = ON  (input is Limited range, expand to Full)
- *   10 = OFF (input is Full range, do not expand)
- */
-#define SII902X_TPI_AVI_INPUT_RANGE_LIMITED	(1 << 2)
-#define SII902X_TPI_AVI_INPUT_RANGE_FULL	(2 << 2)
+#define SII902X_TPI_AVI_INPUT_RANGE_LIMITED	(2 << 2)
+#define SII902X_TPI_AVI_INPUT_RANGE_FULL	(1 << 2)
 #define SII902X_TPI_AVI_INPUT_RANGE_AUTO	(0 << 2)
 #define SII902X_TPI_AVI_INPUT_COLORSPACE_BLACK	(3 << 0)
 #define SII902X_TPI_AVI_INPUT_COLORSPACE_YUV422	(2 << 0)
@@ -61,10 +55,6 @@
 #define SII902X_TPI_AVI_INPUT_COLORSPACE_RGB	(0 << 0)
 
 #define SII902X_TPI_AVI_OUT_FORMAT		0xa
-#define SII902X_TPI_AVI_OUTPUT_COLOR_STD_BT709	BIT(4)
-#define SII902X_TPI_AVI_OUTPUT_RANGE_LIMITED	BIT(3)
-#define SII902X_TPI_AVI_OUTPUT_RANGE_FULL	BIT(2)
-#define SII902X_TPI_AVI_OUTPUT_RANGE_AUTO	(0 << 2)
 #define SII902X_TPI_AVI_OUTPUT_COLORSPACE_RGB	(0 << 0)
 
 #define SII902X_TPI_AVI_YC_IN_MODE_SELECT	0xb
@@ -390,18 +380,13 @@ static void sii902x_bridge_mode_set(struct drm_bridge *bridge,
 	u8 buf[HDMI_INFOFRAME_SIZE(AVI)];
 	struct hdmi_avi_infoframe frame;
 	u8 value, index;
-	enum hdmi_quantization_range rgb_quant_range =
-		HDMI_QUANTIZATION_RANGE_FULL;
 
 	u16 pixel_clock_10kHz = adj->clock / 10;
 
 	int ret;
 
-	if (sii902x->sink_is_hdmi) {
+	if (sii902x->sink_is_hdmi)
 		output_mode = SII902X_SYS_CTRL_OUTPUT_HDMI;
-		if (!sii902x->connector.display_info.rgb_quant_range_selectable)
-			rgb_quant_range = drm_default_rgb_quant_range(adj);
-	}
 
 	buf[0] = pixel_clock_10kHz & 0xff;
 	buf[1] = pixel_clock_10kHz >> 8;
@@ -414,13 +399,10 @@ static void sii902x_bridge_mode_set(struct drm_bridge *bridge,
 	buf[8] = SII902X_TPI_CLK_RATIO_1X | SII902X_TPI_AVI_PIXEL_REP_NONE |
 		 SII902X_TPI_AVI_PIXEL_REP_BUS_24BIT;
 
-	buf[9] = SII902X_TPI_AVI_INPUT_RANGE_LIMITED |
+	buf[9] = SII902X_TPI_AVI_INPUT_RANGE_AUTO |
 		 SII902X_TPI_AVI_INPUT_COLORSPACE_YUV422;
 
-	buf[10] = SII902X_TPI_AVI_OUTPUT_COLORSPACE_RGB |
-		  (rgb_quant_range == HDMI_QUANTIZATION_RANGE_LIMITED ?
-		   SII902X_TPI_AVI_OUTPUT_RANGE_LIMITED :
-		   SII902X_TPI_AVI_OUTPUT_RANGE_FULL);
+	buf[10] = SII902X_TPI_AVI_OUTPUT_COLORSPACE_RGB;
 	buf[11] = SII902X_TPI_AVI_CHANNEL_DATA_SWAP;
 
 	mutex_lock(&sii902x->mutex);
@@ -467,30 +449,23 @@ static void sii902x_bridge_mode_set(struct drm_bridge *bridge,
 	if (ret)
 		goto out;
 
-	if (sii902x->sink_is_hdmi) {
-		ret = drm_hdmi_avi_infoframe_from_display_mode(&frame,
-							       &sii902x->connector, adj);
-		if (ret < 0) {
-			DRM_ERROR("couldn't fill AVI infoframe\n");
-			goto out;
-		}
-
-		drm_hdmi_avi_infoframe_quant_range(&frame, &sii902x->connector,
-						   adj, rgb_quant_range);
-
-		ret = hdmi_avi_infoframe_pack(&frame, buf, sizeof(buf));
-		if (ret < 0) {
-			DRM_ERROR("failed to pack AVI infoframe: %d\n", ret);
-			goto out;
-		}
-
-		/* Do not send the infoframe header, but keep the CRC field. */
-		ret = regmap_bulk_write(regmap, SII902X_TPI_AVI_INFOFRAME,
-					buf + HDMI_INFOFRAME_HEADER_SIZE - 1,
-					HDMI_AVI_INFOFRAME_SIZE + 1);
-		if (ret)
-			goto out;
+	ret = drm_hdmi_avi_infoframe_from_display_mode(&frame,
+						       &sii902x->connector, adj);
+	if (ret < 0) {
+		DRM_ERROR("couldn't fill AVI infoframe\n");
+		goto out;
 	}
+
+	ret = hdmi_avi_infoframe_pack(&frame, buf, sizeof(buf));
+	if (ret < 0) {
+		DRM_ERROR("failed to pack AVI infoframe: %d\n", ret);
+		goto out;
+	}
+
+	/* Do not send the infoframe header, but keep the CRC field. */
+	regmap_bulk_write(regmap, SII902X_TPI_AVI_INFOFRAME,
+			  buf + HDMI_INFOFRAME_HEADER_SIZE - 1,
+			  HDMI_AVI_INFOFRAME_SIZE + 1);
 
 	/* enable embedded sync extraction in the end*/
 	value = SII902X_TPI_EMBEDDED_SYNC_ENBALED;

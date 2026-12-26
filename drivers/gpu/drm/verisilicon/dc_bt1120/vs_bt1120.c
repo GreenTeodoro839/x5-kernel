@@ -63,7 +63,7 @@
 struct device *bt1120_dev;
 
 /*
- * RGB to YUV, BT601 limited range conversion parameters
+ * RGB to YUV, BT601 full range conversion parameters
  */
 static s16 RGB2YUV601[RGB_TO_YUV_TABLE_SIZE] = {
 	263, 516, 100, 16, -152, -298, 450, 128, 450, -377, -74, 128,
